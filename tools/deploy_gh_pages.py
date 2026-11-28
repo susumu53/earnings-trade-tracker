@@ -48,10 +48,19 @@ def resolve_git_exe() -> str:
 
 
 GIT_EXE = resolve_git_exe()
+_SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
 
 def run_git(args, cwd=BASE_DIR):
-    res = subprocess.run([GIT_EXE] + args, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    res = subprocess.run(
+        [GIT_EXE] + args,
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=_SUBPROCESS_FLAGS,
+    )
     if res.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed:\n{res.stderr}")
     return res.stdout.strip()
@@ -70,7 +79,12 @@ def deploy_to_gh_pages(skip_export: bool = False, refresh_net_cash: bool = False
     web_dir = os.path.join(BASE_DIR, "web")
     wt_dir = os.path.join(tempfile.gettempdir(), "ett_gh_pages_deploy")
     if os.path.exists(wt_dir):
-        subprocess.run([GIT_EXE, "worktree", "remove", "--force", wt_dir], cwd=BASE_DIR, capture_output=True)
+        subprocess.run(
+            [GIT_EXE, "worktree", "remove", "--force", wt_dir],
+            cwd=BASE_DIR,
+            capture_output=True,
+            creationflags=_SUBPROCESS_FLAGS,
+        )
         shutil.rmtree(wt_dir, ignore_errors=True)
 
     print("\n🚀 GitHub Pages (gh-pagesブランチ) へデプロイ中...")
@@ -101,7 +115,12 @@ def deploy_to_gh_pages(skip_export: bool = False, refresh_net_cash: bool = False
         print("✅ GitHub Pages の更新が完了しました！")
         print("   URL: https://susumu53.github.io/earnings-trade-tracker/")
     finally:
-        subprocess.run([GIT_EXE, "worktree", "remove", "--force", wt_dir], cwd=BASE_DIR, capture_output=True)
+        subprocess.run(
+            [GIT_EXE, "worktree", "remove", "--force", wt_dir],
+            cwd=BASE_DIR,
+            capture_output=True,
+            creationflags=_SUBPROCESS_FLAGS,
+        )
         shutil.rmtree(wt_dir, ignore_errors=True)
 
 
