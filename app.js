@@ -2674,7 +2674,7 @@ function populateNetCashSummaryAndFilters() {
 
   if (elScanned) elScanned.textContent = `${(s.valid_evaluated_count || 0).toLocaleString()} 社`;
   if (elMatched) elMatched.textContent = `${stocks.length.toLocaleString()} 社`;
-  if (elProf) elProf.textContent = `${(s.profitable_matched_count || 0).toLocaleString()} 社`;
+  if (elProf) elProf.textContent = `${(s.pure_and_profitable_count || s.profitable_matched_count || 0).toLocaleString()} 社`;
   if (elDebtFree) elDebtFree.textContent = `${(s.debt_free_matched_count || 0).toLocaleString()} 社`;
   if (elPbr) elPbr.textContent = s.median_pbr !== null && s.median_pbr !== undefined ? `${s.median_pbr} 倍` : '--';
 
@@ -2700,6 +2700,7 @@ function getFilteredAndSortedNetCashStocks() {
   const sortMode = document.getElementById('nc-sort-select')?.value || 'ratio_desc';
 
   const filtered = stocks.filter(r => {
+    if (currentNcFilter === 'pure' && (!r.is_pure_net_cash || !r.is_profitable)) return false;
     if (currentNcFilter === 'profitable' && !r.is_profitable) return false;
     if (currentNcFilter === 'super15' && (r.net_cash_ratio || 0) < 1.5) return false;
     if (currentNcFilter === 'debtfree' && !r.is_debt_free) return false;
@@ -2755,6 +2756,9 @@ function renderNetCashTable() {
     const profBadge = r.is_profitable
       ? `<span class="nc-prof-tag nc-prof-ok">黒字</span>`
       : `<span class="nc-prof-tag nc-prof-warn">赤字注意</span>`;
+    const pureNote = r.is_pure_net_cash === false
+      ? `<span style="display:inline-block; margin-top:3px; font-size:10px; color:var(--accent-amber);" title="決済代行の預り金・前受金等により負債合計が大きい可能性があります">⚠️預り金/総負債確認</span>`
+      : `<span style="display:inline-block; margin-top:3px; font-size:10px; color:var(--accent-emerald);">💎純資産裏付済</span>`;
 
     return `
       <tr>
@@ -2786,8 +2790,8 @@ function renderNetCashTable() {
           配当: <strong style="color:${r.dividend_yield_pct >= 3.0 ? 'var(--accent-amber)' : 'var(--text-main)'};">${divStr}</strong>
         </td>
         <td style="font-family:var(--font-mono); font-size:12px;">
-          ${profBadge}<br>
-          <span style="color:var(--text-muted);">営利率 ${opStr}</span>
+          ${profBadge} <span style="color:var(--text-muted);">営利${opStr}</span><br>
+          ${pureNote}
         </td>
         <td>
           <div class="row-action-btns">
