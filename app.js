@@ -31,6 +31,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   initEventListeners();
   await checkAndInitStaticMode();
   await loadData();
+  await loadScreenerOpportunities();
   loadNetCashData();
 });
 
@@ -1113,11 +1114,28 @@ function initMarketDataHandlers() {
     });
   }
 
-  // 3. 決算直前 注目銘柄スクリーナーモーダル
+  // 3. 今週の注目銘柄スクリーナータブへ移動＆更新
   const btnAutoScreen = document.getElementById('btn-auto-screen-modal');
   if (btnAutoScreen) {
     btnAutoScreen.addEventListener('click', openAutoScreenModal);
   }
+
+  // 全モーダル共通: 背景（黒いオーバーレイ部分）クリックまたは Esc キーで確実に閉じられるようにする
+  document.querySelectorAll('.modal-overlay').forEach(overlay => {
+    overlay.addEventListener('click', (e) => {
+      if (e.target === overlay) {
+        overlay.classList.remove('active');
+      }
+    });
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      const activeModals = Array.from(document.querySelectorAll('.modal-overlay.active'));
+      if (activeModals.length > 0) {
+        activeModals[activeModals.length - 1].classList.remove('active');
+      }
+    }
+  });
 
   // 4. DBクリア / 公開初期データへリセット
   const btnClear = document.getElementById('btn-clear-db');
@@ -1155,21 +1173,29 @@ function initMarketDataHandlers() {
 let currentSelectedStrategy = 'ALL';
 
 function insertOrReplaceScanStatsBar(statsHtml) {
-  document.querySelectorAll('#auto-screen-modal .scan-stats-bar').forEach(el => el.remove());
+  document.querySelectorAll('#tab-screener .scan-stats-bar, #auto-screen-modal .scan-stats-bar').forEach(el => el.remove());
   const tabsEl = document.querySelector('.strategy-filter-tabs');
   if (tabsEl && statsHtml) {
     tabsEl.insertAdjacentHTML('beforebegin', statsHtml);
   }
 }
 
-// 決算直前 注目銘柄スクリーナーモーダルの制御
+// 今週の注目銘柄スクリーナータブへ切り替え＆読み込み
 async function openAutoScreenModal() {
-  const modal = document.getElementById('auto-screen-modal');
+  const screenerTabBtn = document.querySelector('.tab-btn[data-tab="tab-screener"]');
+  if (screenerTabBtn) {
+    screenerTabBtn.click();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+  await loadScreenerOpportunities();
+}
+
+async function loadScreenerOpportunities() {
   const loading = document.getElementById('auto-screen-loading');
   const resultsDiv = document.getElementById('auto-screen-results');
   const container = document.getElementById('opportunities-container');
+  if (!loading || !resultsDiv || !container) return;
 
-  modal.classList.add('active');
   loading.style.display = 'block';
   resultsDiv.style.display = 'none';
   container.innerHTML = '';
@@ -1180,6 +1206,8 @@ async function openAutoScreenModal() {
     loading.style.display = 'none';
     resultsDiv.style.display = 'block';
     currentOpportunities = staticDashboardData.opportunities;
+    const badgeScr = document.getElementById('badge-screener');
+    if (badgeScr) badgeScr.textContent = currentOpportunities.length;
     const scanStats = staticDashboardData.scan_stats;
     if (scanStats) {
       const statsHtml = `<div class="scan-stats-bar" style="background:rgba(6,182,212,0.08); border:1px solid rgba(6,182,212,0.2); border-radius:8px; padding:10px 16px; margin-bottom:12px; font-size:13px; color:var(--text-muted);">
@@ -1208,6 +1236,8 @@ async function openAutoScreenModal() {
     }
 
     currentOpportunities = result.opportunities;
+    const badgeScr = document.getElementById('badge-screener');
+    if (badgeScr) badgeScr.textContent = currentOpportunities.length;
 
     const scanStats = result.scan_stats;
     if (scanStats) {
@@ -1225,7 +1255,7 @@ async function openAutoScreenModal() {
   } catch (err) {
     const loaded = staticDashboardData ? true : await loadStaticData();
     if (loaded && staticDashboardData && Array.isArray(staticDashboardData.opportunities)) {
-      openAutoScreenModal();
+      await loadScreenerOpportunities();
     } else {
       loading.innerHTML = `<p style="color:var(--accent-rose);">自動発掘エラー: ${err.message}</p>`;
     }
@@ -1472,7 +1502,7 @@ async function handleBatchRegister() {
 }
 
 function closeAutoScreenModal() {
-  document.getElementById('auto-screen-modal').classList.remove('active');
+  document.getElementById('auto-screen-modal')?.classList.remove('active');
 }
 
 // 単一銘柄の登録
