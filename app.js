@@ -337,17 +337,24 @@ function computeTechnicalBundleFromRaw(code, name, sector, earningsDate, rawCand
         E_target: round1(currentPrice * 1.25)
       };
 
-  // パターン判定 (market_data.py 準拠)
-  let technicalPattern = '直近高値ブレイク型';
-  if (currentPrice >= high20d * 0.98) {
+  // パターン判定 (market_data.py 収益強化版準拠: 偽ダブルボトム・未放れスクイーズ排除)
+  const tail10 = candles.slice(-10);
+  const high10d = Math.max(...tail10.map(c => c.high));
+  const ma5 = rollingMean(closes, closes.length - 1, 5) ?? currentPrice;
+  const ma25Prev5 = closes.length >= 30 ? rollingMean(closes, closes.length - 6, 25) : ma25;
+  const ma25Rising = ma25 >= (ma25Prev5 ?? ma25) * 0.998;
+  const curVolRatio = (last.vol_ma25 && last.vol_ma25 > 0) ? (last.volume / last.vol_ma25) : 1.0;
+
+  let technicalPattern = '下降・様子見型';
+  if (currentPrice >= high20d * 0.985 && currentPrice >= ma25) {
     technicalPattern = '直近高値ブレイク型';
-  } else if (ma25 > 0 && (bbUpper - bbLower) / ma25 < 0.08) {
+  } else if (ma25 > 0 && (bbUpper - bbLower) / ma25 < 0.08 && currentPrice > ma25 && currentPrice >= high10d * 0.99 && curVolRatio >= 1.2) {
     technicalPattern = 'ボリンジャースクイーズ型';
-  } else if (ma25 > 0 && Math.abs(currentPrice - ma25) / ma25 <= 0.03 && currentPrice >= ma25 * 0.98) {
+  } else if (ma25 > 0 && Math.abs(currentPrice - ma25) / ma25 <= 0.03 && currentPrice >= ma25 * 0.99 && ma25Rising && currentPrice >= ma5 * 0.995) {
     technicalPattern = '25日線押し目反発型';
-  } else if (currentPrice >= ma25 && ma25 >= ma75) {
+  } else if (currentPrice >= ma25 && ma25 >= ma75 && ma25Rising) {
     technicalPattern = 'カップウィズハンドル型';
-  } else {
+  } else if (currentPrice >= ma25 && currentPrice > ma5 && lowA < ma25 * 0.96 && pullC >= lowA * 0.99 && currentPrice >= high10d * 0.98) {
     technicalPattern = 'ダブルボトム反転型';
   }
 
@@ -355,9 +362,10 @@ function computeTechnicalBundleFromRaw(code, name, sector, earningsDate, rawCand
   if (technicalPattern === '直近高値ブレイク型') rawTarget = waveTargets.V_target;
   else if (technicalPattern === 'カップウィズハンドル型') rawTarget = waveTargets.E_target;
 
-  const maxRealisticTarget = round1(Math.min(currentPrice * 1.28, currentPrice + atr14 * 4.5));
+  const maxRealisticTarget = round1(Math.min(currentPrice * 1.18, currentPrice + atr14 * 3.2));
   let targetPrice = round1(Math.min(rawTarget, maxRealisticTarget));
-  if (targetPrice <= currentPrice) targetPrice = round1(currentPrice * 1.08);
+  if (targetPrice <= currentPrice) targetPrice = round1(currentPrice + Math.max(atr14 * 2.0, currentPrice * 0.06));
+  const halfTargetPrice = round1(currentPrice + Math.max(atr14 * 1.6, (targetPrice - currentPrice) * 0.55));
 
   const candidateStop = round1(Math.min(pullC * 0.97, ma25 * 0.97));
   const minStopDist = round1(currentPrice - atr14 * 1.2);
@@ -409,6 +417,7 @@ function computeTechnicalBundleFromRaw(code, name, sector, earningsDate, rawCand
     wave_c: pullC,
     wave_targets: waveTargets,
     target_price: targetPrice,
+    half_target_price: halfTargetPrice,
     stop_loss: stopLoss,
     expected_return_pct: expectedReturnPct,
     risk_reward_ratio: rrRatio,
@@ -1264,10 +1273,11 @@ function renderFilteredOpportunities() {
         </div>
 
         <div class="opp-meta">
-          <span>決算予定: <strong>${opp.earnings_date}</strong> <span style="color:var(--accent-orange); font-weight:700;">(${opp.days_until_earnings === 0 ? '本日発表予定！' : opp.days_until_earnings === 1 ? '明日発表！' : `あと約${opp.days_until_earnings}日`})</span></span>
+          <span>決算日: <strong>${opp.earnings_date}</strong> <span style="color:${opp.days_until_earnings < 0 ? 'var(--accent-emerald)' : 'var(--accent-orange)'}; font-weight:700;">(${opp.days_until_earnings < 0 ? `好決算発表済・${Math.abs(opp.days_until_earnings)}日前` : opp.days_until_earnings === 0 ? '本日発表予定！' : opp.days_until_earnings === 1 ? '明日発表！' : `あと約${opp.days_until_earnings}日`})</span></span>
           <span>テクニカル: <strong>${opp.technical_pattern}</strong></span>
           <span>25日線乖離: ${opp.ma25_bias_pct >= 0 ? '+' : ''}${opp.ma25_bias_pct}%</span>
           <span>業績判定: <strong style="color:var(--accent-amber);">${opp.revision_probability || '★★★ 標準'}</strong></span>
+          ${opp.progress_op !== null && opp.progress_op !== undefined ? `<span>対通期進捗: <strong style="color:var(--text-cyan);">${opp.progress_op}%</strong></span>` : ''}
           ${opp.earnings_growth !== null && opp.earnings_growth !== undefined ? `<span>純利益成長: <strong style="color:var(--accent-emerald);">${opp.earnings_growth >= 0 ? '+' : ''}${opp.earnings_growth}%</strong></span>` : ''}
           ${opp.market_cap ? `<span>時価総額: ${Math.round(opp.market_cap / 100000000).toLocaleString()}億円</span>` : ''}
           ${opp.volume_ratio ? `<span>出来高比: ${opp.volume_ratio}倍</span>` : ''}
@@ -1275,6 +1285,7 @@ function renderFilteredOpportunities() {
         <div class="opp-price-box">
           <span>現値: <strong>${opp.current_price.toLocaleString()}円</strong></span> ➔ 
           <span>想定目標: <strong class="opp-target-val">${opp.target_price.toLocaleString()}円 (+${opp.expected_return_pct}%)</strong></span>
+          ${opp.half_target_price ? `<span style="color:var(--text-cyan);">| 半分利確: ${opp.half_target_price.toLocaleString()}円</span>` : ''}
           <span style="color:var(--text-dim);">| 損切り: ${opp.stop_loss.toLocaleString()}円 (RR: 1:${opp.risk_reward_ratio})</span>
         </div>
         <div class="opp-reasons">
@@ -2493,6 +2504,24 @@ function closePositionModal() {
   document.getElementById('position-modal')?.classList.remove('active');
 }
 
+function getTsePriceLimit(price) {
+  if (price < 100) return 30;
+  if (price < 200) return 50;
+  if (price < 500) return 80;
+  if (price < 700) return 100;
+  if (price < 1000) return 150;
+  if (price < 1500) return 300;
+  if (price < 2000) return 400;
+  if (price < 3000) return 500;
+  if (price < 5000) return 700;
+  if (price < 7000) return 1000;
+  if (price < 10000) return 1500;
+  if (price < 15000) return 3000;
+  if (price < 20000) return 4000;
+  if (price < 30000) return 5000;
+  return 7000;
+}
+
 function recalculateModalPosition() {
   if (!currentModalOpp) return;
   const capital = parseFloat(document.getElementById('pos-m-capital')?.value || 1000000);
@@ -2500,13 +2529,24 @@ function recalculateModalPosition() {
   const cur = currentModalOpp.current_price;
   const stop = currentModalOpp.stop_loss;
   const target = currentModalOpp.target_price;
+  const strat = String(currentModalOpp.strategy || 'A').toUpperCase();
 
   const maxLoss = capital * (riskPct / 100);
   const stopWidth = Math.abs(cur - stop) || (cur * 0.05);
-  let shares = Math.floor((maxLoss / stopWidth) / 100) * 100;
+  let exactShares = maxLoss / stopWidth;
+  let gapCapped = false;
+  if (strat === 'B') {
+    const tseLimit = getTsePriceLimit(cur);
+    const maxGapShares = (capital * 0.03) / tseLimit;
+    if (maxGapShares < exactShares) {
+      exactShares = maxGapShares;
+      gapCapped = true;
+    }
+  }
+  let shares = Math.floor(exactShares / 100) * 100;
   let isOddLot = false;
   if (shares === 0) {
-    shares = Math.max(1, Math.floor(maxLoss / stopWidth));
+    shares = Math.max(1, Math.floor(exactShares));
     isOddLot = true;
   }
 
@@ -2524,7 +2564,8 @@ function recalculateModalPosition() {
   const elRR = document.getElementById('pos-m-rr');
   const elCapRatio = document.getElementById('pos-m-cap-ratio');
 
-  if (elShares) elShares.textContent = `${shares.toLocaleString()} 株${isOddLot ? ' (単元未満株)' : ''}`;
+  const lotSuffix = `${isOddLot ? ' (単元未満株)' : ''}${gapCapped ? ' [S安3%上限適用]' : ''}`;
+  if (elShares) elShares.textContent = `${shares.toLocaleString()} 株${lotSuffix}`;
   if (elMargin) elMargin.textContent = `${reqMargin.toLocaleString()} 円 (総額: ${totalCost.toLocaleString()}円)`;
   if (elLoss) elLoss.textContent = `-${actualLoss.toLocaleString()} 円 (資金の -${round1(actualLoss / capital * 100)}%)`;
   if (elProfit) elProfit.textContent = `+${profit.toLocaleString()} 円 (資金の +${round1(profit / capital * 100)}%)`;
