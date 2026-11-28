@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;700&family=Noto+Sans+JP:wght@400;500;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=20261129">
+  <link rel="stylesheet" href="style.css?v=20261129b">
 </head>
 <body>
   <div class="app-container">
@@ -29,8 +29,8 @@
           <option value="2026Q2">2026年 Q2</option>
           <option value="2026Q1">2026年 Q1</option>
         </select>
-        <button id="btn-auto-screen-modal" class="btn btn-primary" title="決算日が近い注目銘柄を東証全銘柄から自動発掘">
-          🔍 決算直前 注目銘柄スクリーナー
+        <button id="btn-auto-screen-modal" class="btn btn-primary" title="今週の決算注目銘柄（3大戦略スクリーナー）を表示">
+          🔥 今週の注目銘柄を見る
         </button>
         <button id="btn-clear-db" class="btn btn-danger-outline btn-sm" title="データベースをクリアして実運用を開始">🧹 本番用にDB初期化</button>
       </div>
@@ -40,7 +40,10 @@
 
     <!-- タブナビゲーション -->
     <nav class="tab-nav">
-      <button class="tab-btn active" data-tab="tab-watchlist">
+      <button class="tab-btn active" data-tab="tab-screener">
+        <span class="icon">🔥</span> 今週の注目銘柄（3大戦略） <span class="badge" id="badge-screener">0</span>
+      </button>
+      <button class="tab-btn" data-tab="tab-watchlist">
         <span class="icon">📋</span> 監視・予測リスト <span class="badge" id="badge-total">0</span>
       </button>
       <button class="tab-btn" data-tab="tab-new-pickup">
@@ -57,8 +60,84 @@
     <!-- メインコンテンツ -->
     <main class="content-area">
 
+      <!-- タブ0 (初期ホーム画面): 今週の決算注目銘柄（3大戦略スクリーナー） -->
+      <section id="tab-screener" class="tab-pane active">
+        <!-- はじめての方でも迷わない3ステップ案内バー -->
+        <div class="onboarding-steps-bar">
+          <div class="ob-step">
+            <span class="ob-num">STEP 1</span>
+            <span class="ob-txt">下の<strong>3大戦略タブ</strong>から今週の注目銘柄をチェック</span>
+          </div>
+          <span class="ob-arrow">➔</span>
+          <div class="ob-step">
+            <span class="ob-num">STEP 2</span>
+            <span class="ob-txt">気になる銘柄の<strong>「📈 チャート確認」「💼 ロット計算」</strong>を押す</span>
+          </div>
+          <span class="ob-arrow">➔</span>
+          <div class="ob-step">
+            <span class="ob-num">STEP 3</span>
+            <span class="ob-txt"><strong>「💾 登録」</strong>で監視リストへ保存！（超割安株は右端の<strong>💰実質ネットキャッシュ株</strong>タブへ）</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header" style="flex-wrap:wrap; gap:10px;">
+            <div>
+              <h3>🔥 今週の決算トレード注目銘柄（東証全銘柄・3大戦略スクリーニング結果）</h3>
+              <p class="card-desc" style="margin:4px 0 0;">JPX公式決算スケジュール・株探の会社通期予想進捗率・適時開示（上方/下方修正）・日足テクニカルを統合解析し、負けパターンや下方修正地雷を除いた厳選候補です。</p>
+            </div>
+          </div>
+
+          <div id="auto-screen-loading" style="text-align:center; padding:30px;">
+            <div class="spinner"></div>
+            <p style="margin-top:10px; color:var(--text-cyan); font-weight:600;">最新の注目銘柄データを読み込み中...</p>
+          </div>
+
+          <div id="auto-screen-results" style="display:none;">
+            <!-- 3大戦略フィルタータブ -->
+            <div class="strategy-filter-tabs">
+              <button type="button" class="strat-tab-btn active" data-strategy="ALL" onclick="filterOpportunitiesByStrategy('ALL')">
+                🌐 すべて (<span id="strat-count-all">0</span>)
+              </button>
+              <button type="button" class="strat-tab-btn strat-btn-a" data-strategy="A" onclick="filterOpportunitiesByStrategy('A')">
+                ⚡ 戦略A: 決算前モメンタム (<span id="strat-count-a">0</span>)
+              </button>
+              <button type="button" class="strat-tab-btn strat-btn-b" data-strategy="B" onclick="filterOpportunitiesByStrategy('B')">
+                🎯 戦略B: 決算またぎ上方修正 (<span id="strat-count-b">0</span>)
+              </button>
+              <button type="button" class="strat-tab-btn strat-btn-c" data-strategy="C" onclick="filterOpportunitiesByStrategy('C')">
+                🚀 戦略C: 決算後PEAD (<span id="strat-count-c">0</span>)
+              </button>
+            </div>
+
+            <!-- 戦略解説ガイドバナー -->
+            <div id="strategy-guide-banner" class="strategy-guide-banner">
+              <span id="strat-guide-icon">🌐</span>
+              <span id="strat-guide-text">プロの決算トレード3大戦略（戦略A: 前モメンタム / 戦略B: またぎ / 戦略C: 後PEAD）に基づき銘柄を自動分類。タブで絞り込めます。</span>
+            </div>
+
+            <!-- 一括登録コントロールバー -->
+            <div class="batch-action-bar">
+              <label class="select-all-label">
+                <input type="checkbox" id="chk-select-all-opps" checked>
+                <span>表示中の銘柄をすべて選択 (<span id="opps-selected-count">0</span>件)</span>
+              </label>
+              <div class="batch-btns">
+                <button type="button" id="btn-batch-register-selected" class="btn btn-primary btn-sm">
+                  🚀 選択した銘柄を監視リストへ一括登録する
+                </button>
+              </div>
+            </div>
+
+            <div class="opportunities-grid" id="opportunities-container">
+              <!-- 動的生成 -->
+            </div>
+          </div>
+        </div>
+      </section>
+
       <!-- タブ1: 監視・予測リスト -->
-      <section id="tab-watchlist" class="tab-pane active">
+      <section id="tab-watchlist" class="tab-pane">
         <!-- 簡易KPIバー -->
         <div class="mini-kpi-row">
           <div class="mini-kpi-card">
@@ -562,7 +641,7 @@
       <div class="modal-card">
         <div class="modal-header">
           <h3 id="modal-title">📝 決算後1週間 結果記録</h3>
-          <button class="btn-close" onclick="closeResultModal()">&times;</button>
+          <button type="button" class="btn-close" onclick="closeResultModal()">✕ 閉じる</button>
         </div>
         <form id="form-result">
           <input type="hidden" id="r-pred-id">
@@ -629,66 +708,6 @@
       </div>
     </div>
 
-    <!-- 決算直前 注目銘柄スクリーナーモーダル -->
-    <div class="modal-overlay" id="auto-screen-modal">
-      <div class="modal-card modal-lg">
-        <div class="modal-header">
-          <h3>🔍 決算直前スクリーニング：決算トレード注目銘柄</h3>
-          <button class="btn-close" onclick="closeAutoScreenModal()">&times;</button>
-        </div>
-        <div class="modal-body">
-          <p class="card-desc">東証全銘柄（JPX公式決算発表スケジュール）から「決算日が当日から14日後」「出来高・値動きあり」「テクニカル上昇形状」「リスクリワード良好」の条件を決算トレード特化の7カテゴリで総合スコアリングし、注目銘柄をリアルタイム発掘しました。</p>
-          <div id="auto-screen-loading" style="text-align:center; padding:30px;">
-            <div class="spinner"></div>
-            <p style="margin-top:10px; color:var(--text-cyan); font-weight:600;">東証全銘柄の決算日（当日から14日後）をスキャン → 該当銘柄のテクニカル詳細分析中...</p>
-          </div>
-          <div id="auto-screen-results" style="display:none;">
-            <!-- 3大戦略フィルタータブ -->
-            <div class="strategy-filter-tabs">
-              <button type="button" class="strat-tab-btn active" data-strategy="ALL" onclick="filterOpportunitiesByStrategy('ALL')">
-                🌐 すべて (<span id="strat-count-all">0</span>)
-              </button>
-              <button type="button" class="strat-tab-btn strat-btn-a" data-strategy="A" onclick="filterOpportunitiesByStrategy('A')">
-                ⚡ 戦略A: 決算前モメンタム (<span id="strat-count-a">0</span>)
-              </button>
-              <button type="button" class="strat-tab-btn strat-btn-b" data-strategy="B" onclick="filterOpportunitiesByStrategy('B')">
-                🎯 戦略B: 決算またぎ上方修正 (<span id="strat-count-b">0</span>)
-              </button>
-              <button type="button" class="strat-tab-btn strat-btn-c" data-strategy="C" onclick="filterOpportunitiesByStrategy('C')">
-                🚀 戦略C: 決算後PEAD (<span id="strat-count-c">0</span>)
-              </button>
-            </div>
-
-            <!-- 戦略解説ガイドバナー -->
-            <div id="strategy-guide-banner" class="strategy-guide-banner">
-              <span id="strat-guide-icon">💡</span>
-              <span id="strat-guide-text">プロの決算トレード3大戦略に基づき銘柄を分類中。タブをクリックして戦略別に絞り込めます。</span>
-            </div>
-
-            <!-- 一括登録コントロールバー -->
-            <div class="batch-action-bar">
-              <label class="select-all-label">
-                <input type="checkbox" id="chk-select-all-opps" checked>
-                <span>表示中の銘柄をすべて選択 (<span id="opps-selected-count">0</span>件)</span>
-              </label>
-              <div class="batch-btns">
-                <button type="button" id="btn-batch-register-selected" class="btn btn-primary btn-sm">
-                  🚀 選択した銘柄を一括登録する
-                </button>
-              </div>
-            </div>
-
-            <div class="opportunities-grid" id="opportunities-container">
-              <!-- 動的生成 -->
-            </div>
-          </div>
-        </div>
-        <div class="modal-actions">
-          <button type="button" class="btn btn-secondary" onclick="closeAutoScreenModal()">閉じる</button>
-        </div>
-      </div>
-    </div>
-
     <!-- テクニカル分析＆ローソク足チャートモーダル -->
     <div class="modal-overlay" id="chart-modal">
       <div class="modal-card modal-xl">
@@ -698,7 +717,7 @@
             <span class="header-tag" id="chart-pattern-badge">パターン</span>
             <span class="live-indicator"><span class="live-dot"></span> 日足ローソク足 & 出来高</span>
           </div>
-          <button class="btn-close" onclick="closeChartModal()">&times;</button>
+          <button type="button" class="btn-close" onclick="closeChartModal()">✕ 閉じる</button>
         </div>
         <div class="modal-body chart-modal-body">
           <div id="chart-loading" style="text-align:center; padding:50px;">
@@ -809,7 +828,7 @@
             <h3 id="pos-modal-title">💼 100万円資金管理ポジションサイザー</h3>
             <span class="header-tag" style="background:rgba(245,158,11,0.15); color:var(--accent-amber);">100万➔600万設計</span>
           </div>
-          <button class="btn-close" onclick="closePositionModal()">&times;</button>
+          <button type="button" class="btn-close" onclick="closePositionModal()">✕ 閉じる</button>
         </div>
         <div class="modal-body">
           <p class="card-desc">1トレードの許容リスク（資産の2%等）に基づき、この銘柄で何株買うべきかを厳密に算出します。</p>
@@ -876,7 +895,7 @@
       <div class="modal-card modal-lg">
         <div class="modal-header">
           <h3>📄 次期決算シーズン分析レポート (Markdown)</h3>
-          <button class="btn-close" onclick="closeMarkdownModal()">&times;</button>
+          <button type="button" class="btn-close" onclick="closeMarkdownModal()">✕ 閉じる</button>
         </div>
         <div class="modal-body">
           <textarea id="markdown-content" rows="18" class="input-textarea code-font" readonly></textarea>
@@ -890,6 +909,6 @@
 
   </div>
 
-  <script src="app.js?v=20261129"></script>
+  <script src="app.js?v=20261129b"></script>
 </body>
 </html>
