@@ -107,23 +107,38 @@ class StockAnalysis:
         return {1: 25.0, 2: 50.0, 3: 75.0, 4: 100.0}.get(q, 25.0)
 
 
-def extract_financial_progress(ticker_obj: Any = None, info: Optional[dict] = None) -> dict:
+def extract_financial_progress(ticker_obj: Any = None, info: Optional[dict] = None, ticker_code: Optional[str] = None) -> dict:
     """
-    yfinanceのTickerオブジェクトまたはinfo辞書から四半期財務進捗率およびコンセンサス乖離を自動抽出・推計する。
+    株探（Kabutan）の本物の会社通期予想・対通期進捗率・過去同四半期平均（季節性補正）を第1優先で取得し、
+    取得不可時はyfinanceの四半期財務諸表・infoからフォールバック推計する。
 
     Returns:
         dict:
-            - progress_op: 営業利益進捗率 (%)
-            - progress_deviation: 進捗率乖離 (pt, 正なら上方修正期待、負なら未達懸念)
+            - progress_op: 対通期進捗率 (%)
+            - avg_historical_progress: 過去同四半期の平均進捗率 (%)
+            - progress_deviation: 季節性補正済みの進捗率乖離 (pt)
             - surprise_vs_consensus: コンセンサス乖離率 (%)
             - revision_stars: 推定星数 (1〜5)
             - revision_probability: 判定ラベル
-            - quarter_label: 四半期区分 ("1Q", "2Q", 等)
+            - quarter_label: 四半期区分 ("1Q", "2Q", "3Q", "本決算")
+            - recent_upward_revision: 今期直近の上方修正有無 (bool)
+            - recent_downward_revision: 今期直近の下方修正有無 (bool)
+            - source: データソース名
     """
     if info is None and ticker_obj is not None:
-        info = getattr(ticker_obj, "info", {}) or {}
+        try:
+            info = getattr(ticker_obj, "info", {}) or {}
+        except Exception:
+            info = {}
     elif info is None:
         info = {}
+
+    # 銘柄コード特定
+    code = ticker_code or ""
+    if not code and ticker_obj is not None:
+        code = str(getattr(ticker_obj, "ticker", "")).upper().replace(".T", "")
+    if not code and info.get("symbol"):
+        code = str(info["symbol"]).upper().replace(".T", "")
 
     # 1. コンセンサス乖離率（アナリスト目標株価 vs 現在値）
     surprise_vs_consensus = None
@@ -132,78 +147,98 @@ def extract_financial_progress(ticker_obj: Any = None, info: Optional[dict] = No
     if target_mean and current_price and current_price > 0:
         surprise_vs_consensus = round(((target_mean - current_price) / current_price) * 100, 1)
 
-    # 2. 四半期財務諸表からの進捗率解析
     quarter_label = "不明"
     progress_op = None
+    avg_hist_progress = None
     progress_deviation = None
+    recent_up_rev = False
+    recent_down_rev = False
+    latest_q_op_yoy = None
+    full_year_op_yoy = None
+    data_source = "YFINANCE_FALLBACK"
 
-    stmt = getattr(ticker_obj, "quarterly_income_stmt", None) if ticker_obj is not None else None
-    if stmt is not None and hasattr(stmt, "empty") and not stmt.empty:
+    # 2. 第1優先: 株探（Kabutan）から本物の会社通期予想＆季節性比較進捗率を取得
+    company_name_ja = ""
+    if code:
         try:
-            # 営業利益行の探索
-            op_row = None
-            for key in ["Operating Income", "Total Operating Income As Reported"]:
-                if key in stmt.index:
-                    op_row = stmt.loc[key]
-                    break
-
-            # 売上高行の探索
-            rev_row = None
-            for key in ["Total Revenue", "Operating Revenue"]:
-                if key in stmt.index:
-                    rev_row = stmt.loc[key]
-                    break
-
-            if op_row is not None and len(op_row) > 0:
-                latest_date = op_row.index[0]
-                month = latest_date.month if hasattr(latest_date, "month") else 6
-                # 3月決算ベースでの四半期推定
-                if month in (4, 5, 6):
-                    quarter = 1
-                    quarter_label = "1Q"
-                elif month in (7, 8, 9):
-                    quarter = 2
-                    quarter_label = "2Q"
-                elif month in (10, 11, 12):
-                    quarter = 3
-                    quarter_label = "3Q"
-                else:
-                    quarter = 4
-                    quarter_label = "本決算"
-
-                latest_op = float(op_row.iloc[0])
-                latest_rev = float(rev_row.iloc[0]) if rev_row is not None and len(rev_row) > 0 else 0.0
-
-                # 過去4四半期営業利益の合計を通期換算の基準値とする
-                four_q_op = float(op_row.head(4).sum()) if len(op_row) >= 4 else latest_op * 4
-                if four_q_op > 0:
-                    # 四半期単体ではなく期首からの累計進捗を推計（四半期×標準進捗との比率）
-                    expected_standard = {1: 0.25, 2: 0.50, 3: 0.75, 4: 1.00}.get(quarter, 0.25)
-                    # 1四半期あたり期待値
-                    q_expected_op = four_q_op * 0.25
-                    op_ratio = latest_op / q_expected_op if q_expected_op > 0 else 1.0
-                    progress_deviation = round((op_ratio - 1.0) * 20.0, 1)  # 20%上振れなら+4pt
-                    progress_op = round((expected_standard * op_ratio) * 100, 1)
+            try:
+                from tools.kabutan_client import fetch_kabutan_finance
+            except ImportError:
+                from kabutan_client import fetch_kabutan_finance
+            kb = fetch_kabutan_finance(code)
+            if kb:
+                company_name_ja = kb.get("company_name", "") or ""
+            if kb and kb.get("current_progress_pct") is not None:
+                progress_op = kb["current_progress_pct"]
+                avg_hist_progress = kb.get("avg_historical_progress_pct")
+                progress_deviation = kb.get("progress_deviation")
+                quarter_label = kb.get("quarter_label", "不明")
+                recent_up_rev = bool(kb.get("recent_upward_revision", False))
+                recent_down_rev = bool(kb.get("recent_downward_revision", False))
+                latest_q_op_yoy = kb.get("latest_q_op_yoy_pct")
+                full_year_op_yoy = kb.get("full_year_op_yoy_pct")
+                data_source = kb.get("source", "KABUTAN_OFFICIAL_TABLE")
         except Exception:
             pass
 
-    # 3. 財務諸表が直接取れない場合、info の earningsGrowth 等からフォールバック推計
+    # 3. 第2優先（フォールバック）: yfinance 四半期財務諸表からの進捗率解析
+    if progress_deviation is None:
+        stmt = getattr(ticker_obj, "quarterly_income_stmt", None) if ticker_obj is not None else None
+        if stmt is not None and hasattr(stmt, "empty") and not stmt.empty:
+            try:
+                op_row = None
+                for key in ["Operating Income", "Total Operating Income As Reported"]:
+                    if key in stmt.index:
+                        op_row = stmt.loc[key]
+                        break
+
+                if op_row is not None and len(op_row) > 0:
+                    latest_date = op_row.index[0]
+                    month = latest_date.month if hasattr(latest_date, "month") else 6
+                    if month in (4, 5, 6):
+                        quarter, quarter_label = 1, "1Q"
+                    elif month in (7, 8, 9):
+                        quarter, quarter_label = 2, "2Q"
+                    elif month in (10, 11, 12):
+                        quarter, quarter_label = 3, "3Q"
+                    else:
+                        quarter, quarter_label = 4, "本決算"
+
+                    latest_op = float(op_row.iloc[0])
+                    four_q_op = float(op_row.head(4).sum()) if len(op_row) >= 4 else latest_op * 4
+                    if four_q_op > 0:
+                        expected_standard = {1: 0.25, 2: 0.50, 3: 0.75, 4: 1.00}.get(quarter, 0.25)
+                        avg_hist_progress = round(expected_standard * 100, 1)
+                        q_expected_op = four_q_op * 0.25
+                        op_ratio = latest_op / q_expected_op if q_expected_op > 0 else 1.0
+                        progress_deviation = round((op_ratio - 1.0) * 20.0, 1)
+                        progress_op = round((expected_standard * op_ratio) * 100, 1)
+            except Exception:
+                pass
+
     if progress_deviation is None:
         eg = info.get("earningsGrowth")
         if eg is not None:
             eg_pct = float(eg) * 100
-            # 前年同期比成長率から進捗乖離を代理推計（例: +20%増益なら +5.0pt 乖離）
             progress_deviation = round(eg_pct * 0.25, 1)
 
-    # 4. 上方修正可能性・星判定
+    # 4. 上方修正可能性・星判定（直近下方修正があれば厳格減点、増益＋高進捗なら高評価）
     dev = progress_deviation if progress_deviation is not None else 0.0
+    effective_dev = dev
+    if latest_q_op_yoy is not None:
+        if latest_q_op_yoy >= 20.0:
+            effective_dev += 3.0
+        elif latest_q_op_yoy < -10.0:
+            effective_dev -= 5.0
     if surprise_vs_consensus is not None:
-        # コンセンサス上振れ期待がある場合は合算評価
-        effective_dev = dev + (surprise_vs_consensus * 0.2)
-    else:
-        effective_dev = dev
+        effective_dev += surprise_vs_consensus * 0.15
+    if recent_down_rev:
+        effective_dev -= 12.0
 
-    if effective_dev >= 10.0:
+    if recent_down_rev or effective_dev < -3.0:
+        rev_prob = "★ 低い（下方修正リスクあり）"
+        rev_stars = 1
+    elif effective_dev >= 10.0:
         rev_prob = "★★★★★ 非常に高い（80%以上）"
         rev_stars = 5
     elif effective_dev >= 5.0:
@@ -212,20 +247,24 @@ def extract_financial_progress(ticker_obj: Any = None, info: Optional[dict] = No
     elif effective_dev >= 1.0:
         rev_prob = "★★★ やや高い（30-50%）"
         rev_stars = 3
-    elif effective_dev >= -3.0:
+    else:
         rev_prob = "★★ 普通（10-30%）"
         rev_stars = 2
-    else:
-        rev_prob = "★ 低い（下方修正リスクあり）"
-        rev_stars = 1
 
     return {
+        "company_name": company_name_ja,
         "progress_op": progress_op,
+        "avg_historical_progress": avg_hist_progress,
         "progress_deviation": progress_deviation,
         "surprise_vs_consensus": surprise_vs_consensus,
         "revision_stars": rev_stars,
         "revision_probability": rev_prob,
-        "quarter_label": quarter_label
+        "quarter_label": quarter_label,
+        "recent_upward_revision": recent_up_rev,
+        "recent_downward_revision": recent_down_rev,
+        "latest_q_op_yoy_pct": latest_q_op_yoy,
+        "full_year_op_yoy_pct": full_year_op_yoy,
+        "source": data_source,
     }
 
 

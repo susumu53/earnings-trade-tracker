@@ -365,22 +365,34 @@ def fetch_stock_live_data(ticker_input: str, force_refresh: bool = False) -> Dic
         wave_v = round(current_price * 1.20, 1)
         wave_e = round(current_price * 1.25, 1)
 
-    # 5. テクニカル形状パターンの自動判定（実態に即した判定基準）
-    technical_pattern = "直近高値ブレイク型"
-    if current_price >= high_20d * 0.98:
-        technical_pattern = "直近高値ブレイク型"
-    elif (bb_upper - bb_lower) / ma25 < 0.08:
-        technical_pattern = "ボリンジャースクイーズ型"
-    elif abs(current_price - ma25) / ma25 <= 0.03 and current_price >= ma25 * 0.98:
-        technical_pattern = "25日線押し目反発型"
-    elif current_price >= ma25 >= ma75:
-        # パーフェクトオーダー・強気トレンド継続型
-        technical_pattern = "カップウィズハンドル型"
-    else:
-        technical_pattern = "ダブルボトム反転型"
+    # 5. テクニカル形状パターンの厳格判定（負けパターン＝下落ナイフの偽ダブルボトム＆未放れスクイーズを排除）
+    ma5 = round(float(close_series.rolling(window=5).mean().iloc[-1]), 1) if len(close_series) >= 5 else current_price
+    ma25_prev5 = float(close_series.rolling(window=25).mean().iloc[-6]) if len(close_series) >= 30 else ma25
+    ma25_rising = ma25 >= (ma25_prev5 * 0.997)
+    high_10d = round(float(high_series.tail(10).max()), 1)
 
-    # 目標株価と損切りラインの自動推奨（P2-4: ATRによる現実的キャップ）
-    # パターンに応じて選定
+    if len(volume_series) >= 25:
+        _v5 = float(volume_series.tail(5).mean())
+        _vp20 = float(volume_series.iloc[-25:-5].mean())
+        pre_vol_ratio = (_v5 / _vp20) if _vp20 > 0 else 1.0
+    else:
+        pre_vol_ratio = 1.0
+
+    if current_price >= high_20d * 0.98 and current_price >= ma25:
+        technical_pattern = "直近高値ブレイク型"
+    elif ma25 > 0 and (bb_upper - bb_lower) / ma25 < 0.09 and current_price > ma25 and current_price >= high_10d * 0.99 and pre_vol_ratio >= 1.2:
+        technical_pattern = "ボリンジャースクイーズ型"
+    elif ma25 > 0 and abs(current_price - ma25) / ma25 <= 0.035 and current_price >= ma25 * 0.985 and ma25_rising and current_price >= ma5 * 0.995:
+        technical_pattern = "25日線押し目反発型"
+    elif current_price >= ma25 >= ma75 and ma25_rising:
+        technical_pattern = "カップウィズハンドル型"
+    elif current_price >= ma5 and current_price >= low_20d * 1.035 and current_price >= high_10d * 0.96 and ma25_bias >= -8.0:
+        technical_pattern = "ダブルボトム反転型"
+    else:
+        # 25MA下向き下落トレンドや方向感のないレンジは「下降・様子見型」とし、無理なエントリー対象から除外する
+        technical_pattern = "下降・様子見型"
+
+    # 目標株価と損切りラインの自動推奨（TIME期限切れ多発を防ぎ、1〜2週間で到達可能な現実的利確幅へ最適化）
     if technical_pattern == "直近高値ブレイク型":
         raw_target = wave_v
     elif technical_pattern == "カップウィズハンドル型":
@@ -388,22 +400,23 @@ def fetch_stock_live_data(ticker_input: str, force_refresh: bool = False) -> Dic
     else:
         raw_target = wave_n
 
-    # 決算トレード期間（1〜2週間）として非現実的な急騰目標（+30%超など）をATR基準でキャップ
-    max_realistic_target = round(min(current_price * 1.28, current_price + (atr14 * 4.5)), 1)
+    max_realistic_target = round(min(current_price * 1.18, current_price + (atr14 * 3.2)), 1)
     recommended_target = round(min(raw_target, max_realistic_target), 1)
-    if recommended_target <= current_price:
-        recommended_target = round(current_price * 1.08, 1)
+    if recommended_target <= current_price * 1.04:
+        recommended_target = round(min(current_price * 1.12, current_price + max(atr14 * 2.2, current_price * 0.055)), 1)
 
-    # 損切りライン: 25日線下または直近押し目Cだが、ATR×1.2以上のゆとりを確保しヒゲ狩り防止
-    candidate_stop = round(min(pull_c * 0.97, ma25 * 0.97), 1)
-    min_stop_distance = round(current_price - (atr14 * 1.2), 1)
+    # 分割利確（半分利確＋建値ストップ移動）用の第1目標値
+    half_target_price = round(current_price + max(atr14 * 1.6, (recommended_target - current_price) * 0.55), 1)
+
+    # 損切りライン: 直近押し目または25MA下、ATR×1.3のノイズ耐性を確保しつつ -7.5% を下限キャップとする
+    candidate_stop = round(min(pull_c * 0.975, ma25 * 0.975), 1)
+    min_stop_distance = round(current_price - (atr14 * 1.3), 1)
     recommended_stop = round(min(candidate_stop, min_stop_distance), 1)
 
-    # 損切りが深すぎる場合（-10%超）はリスクリワード管理のため -8.5% を下限とする
-    max_stop_level = round(current_price * 0.915, 1)
+    max_stop_level = round(current_price * 0.925, 1)
     recommended_stop = max(recommended_stop, max_stop_level)
     if recommended_stop >= current_price:
-        recommended_stop = round(current_price * 0.95, 1)
+        recommended_stop = round(current_price * 0.955, 1)
 
     # 6. 次回決算予定日の取得
     earnings_date_str = ""
@@ -463,7 +476,7 @@ def fetch_stock_live_data(ticker_input: str, force_refresh: bool = False) -> Dic
     if target_mean_price > 0 and current_price > 0:
         surprise_pct = round(((target_mean_price - current_price) / current_price) * 100, 1)
 
-    # 四半期進捗率および進捗乖離の抽出
+    # 四半期進捗率および進捗乖離の抽出（株探の会社通期予想＆季節性ベンチマーク優先）
     progress_info = {}
     progress_deviation = None
     try:
@@ -471,19 +484,24 @@ def fetch_stock_live_data(ticker_input: str, force_refresh: bool = False) -> Dic
             from tools.progress_calculator import extract_financial_progress
         except ImportError:
             from progress_calculator import extract_financial_progress
-        progress_info = extract_financial_progress(ticker_obj=t, info=info)
+        progress_info = extract_financial_progress(ticker_obj=t, info=info, ticker_code=ticker_code)
         progress_deviation = progress_info.get("progress_deviation")
+        if progress_info.get("company_name") and all(ord(ch) < 128 for ch in str(name)):
+            name = progress_info["company_name"]
     except Exception:
         pass
 
     # 業績モメンタム・上方修正期待度の推計判定（★〜★★★★★）
-    revision_prob, revision_stars = classify_revision(
-        earnings_growth=earnings_growth,
-        revenue_growth=revenue_growth,
-        consensus_status=consensus_status,
-        progress_deviation=progress_deviation,
-        surprise_pct=surprise_pct
-    )
+    if progress_info.get("recent_downward_revision"):
+        revision_prob, revision_stars = "★ 警戒（今期下方修正履歴あり・見送り推奨）", 1
+    else:
+        revision_prob, revision_stars = classify_revision(
+            earnings_growth=earnings_growth,
+            revenue_growth=revenue_growth,
+            consensus_status=consensus_status,
+            progress_deviation=progress_deviation,
+            surprise_pct=surprise_pct
+        )
 
     # 想定リターン & リスクリワード
     reward = recommended_target - current_price
@@ -514,6 +532,7 @@ def fetch_stock_live_data(ticker_input: str, force_refresh: bool = False) -> Dic
             "E_target": wave_e
         },
         "target_price": recommended_target,
+        "half_target_price": half_target_price,
         "stop_loss": recommended_stop,
         "expected_return_pct": exp_return_pct,
         "risk_reward_ratio": rr_ratio,
@@ -529,7 +548,13 @@ def fetch_stock_live_data(ticker_input: str, force_refresh: bool = False) -> Dic
         "earnings_growth": earnings_growth,
         "revenue_growth": revenue_growth,
         "operating_margins": operating_margins,
+        "progress_op": progress_info.get("progress_op"),
+        "avg_historical_progress": progress_info.get("avg_historical_progress"),
         "progress_deviation": progress_deviation,
+        "recent_upward_revision": bool(progress_info.get("recent_upward_revision", False)),
+        "recent_downward_revision": bool(progress_info.get("recent_downward_revision", False)),
+        "latest_q_op_yoy_pct": progress_info.get("latest_q_op_yoy_pct"),
+        "full_year_op_yoy_pct": progress_info.get("full_year_op_yoy_pct"),
         "surprise_pct": surprise_pct,
         "progress_info": progress_info,
         "revision_probability": revision_prob,

@@ -97,13 +97,14 @@ def _safe_num(val: Any) -> float:
 
 def compute_position_plan(o: Dict[str, Any], capital: float = PORTFOLIO_CAPITAL,
                           risk_pct: float = RISK_PER_TRADE_PCT) -> Dict[str, Any]:
-    """1銘柄の推奨株数・買付代金・最大損失額を算出（2%損失ルール、単元超過時はミニ株）"""
+    """1銘柄の推奨株数・買付代金・最大損失額を算出（2%損失ルール＋戦略Bは東証S安3%上限、単元超過時はミニ株）"""
     from tools.position_sizer import calculate_position
 
     c_p = _safe_num(o.get("current_price"))
     s_p = _safe_num(o.get("stop_loss"))
     t_p = _safe_num(o.get("target_price"))
     entry = c_p if c_p > 0 else 1000
+    strat_id = _get_strategy_id(o)
     pos = calculate_position(
         total_capital=capital,
         risk_per_trade_pct=risk_pct,
@@ -111,6 +112,8 @@ def compute_position_plan(o: Dict[str, Any], capital: float = PORTFOLIO_CAPITAL,
         stop_loss_price=s_p if s_p > 0 else entry * 0.95,
         target_price=t_p if t_p > 0 else entry * 1.1,
         unit_shares=100,
+        strategy=strat_id,
+        gap_risk_cap_pct=3.0,
     )
     if pos.risk_exceeded:
         shares = pos.odd_lot_shares
@@ -120,6 +123,8 @@ def compute_position_plan(o: Dict[str, Any], capital: float = PORTFOLIO_CAPITAL,
             "risk": int(round(pos.odd_lot_risk)),
             "odd_lot": True,
             "unit_risk": int(round(pos.actual_risk)),
+            "gap_capped": bool(pos.gap_capped),
+            "limit_down_risk": int(round(pos.limit_down_risk)),
         }
     return {
         "shares": pos.shares,
@@ -127,6 +132,8 @@ def compute_position_plan(o: Dict[str, Any], capital: float = PORTFOLIO_CAPITAL,
         "risk": int(round(pos.actual_risk)),
         "odd_lot": False,
         "unit_risk": int(round(pos.actual_risk)),
+        "gap_capped": bool(pos.gap_capped),
+        "limit_down_risk": int(round(pos.limit_down_risk)),
     }
 
 
@@ -366,12 +373,23 @@ def _build_stock_narrative(
     edate = o.get("earnings_date", "--")
     days = o.get("days_until_earnings", 0)
     b_days = o.get("business_days_until")
-    b_str_inline = f"東証{b_days}営業日後" if b_days is not None else f"{days}日後"
-    b_str_memo = f" / 東証 **{b_days} 営業日後**" if b_days is not None else ""
-    time_left_phrase = f"まだ{b_days}営業日（{days}日間）" if b_days is not None else f"まだ{days}日"
+    half_target = o.get("half_target_price")
+    disc_headline = o.get("disclosure_headline")
+
+    if isinstance(days, (int, float)) and days < 0:
+        b_str_inline = f"発表済み・{abs(int(days))}日前"
+        b_str_memo = f" / 発表済み・{abs(int(days))}日前"
+        days_memo_str = f"発表済（{abs(int(days))}日前）"
+        time_left_phrase = f"発表から{abs(int(days))}日経過"
+    else:
+        b_str_inline = f"東証{b_days}営業日後" if b_days is not None else f"{days}日後"
+        b_str_memo = f" / 東証 **{b_days} 営業日後**" if b_days is not None else ""
+        days_memo_str = f"あと **{days} 日**{b_str_memo}"
+        time_left_phrase = f"まだ{b_days}営業日（{days}日間）" if b_days is not None else f"まだ{days}日"
 
     rev_stars = int(o.get("revision_stars", 3) or 3)
     prog_dev = _extract_progress_deviation(o)
+    prog_op = o.get("progress_op")
     ma25_bias = o.get("ma25_bias_pct")
     avg_turnover = _safe_num(o.get("avg_turnover_25d"))
     turnover_oku = avg_turnover / 100_000_000 if avg_turnover > 0 else 0.0
@@ -385,21 +403,26 @@ def _build_stock_narrative(
     lines.append("")
 
     # --- 第1段落：注目背景と業績ファンダメンタルズ ---
-    timing_intro = f"{edate}（{b_str_inline}）に決算発表を控える{name}は、今回の分析で総合 **{score}点（{rank}）** を獲得しました。"
+    if isinstance(days, (int, float)) and days < 0:
+        timing_intro = f"{edate}（{b_str_inline}）に好決算・適時開示を発表した{name}は、今回の分析で総合 **{score}点（{rank}）** を獲得しました。"
+    else:
+        timing_intro = f"{edate}（{b_str_inline}）に決算発表を控える{name}は、今回の分析で総合 **{score}点（{rank}）** を獲得しました。"
+
+    prog_op_note = f"（対通期進捗率 {prog_op:.1f}%）" if isinstance(prog_op, (int, float)) else ""
     if strat_id == "B":
         if rev_stars >= 4 and prog_dev is not None and prog_dev >= 15.0:
             fund_sentence = (
-                f"最大の魅力は四半期進捗率が標準ペースを **{prog_dev:+.1f}pt** も上回る好調な業績モメンタムにあり、"
+                f"最大の魅力は四半期進捗率が過去同四半期ペースを **{prog_dev:+.1f}pt**{prog_op_note} も上回る好調な業績モメンタムにあり、"
                 "決算発表での上方修正やポジティブサプライズが十分に期待できる水準です。"
             )
         elif rev_stars >= 4 and prog_dev is not None:
             fund_sentence = (
-                f"四半期進捗率の乖離が **{prog_dev:+.1f}pt** と会社計画に対して順調に推移しており、"
+                f"四半期進捗率の乖離が **{prog_dev:+.1f}pt**{prog_op_note} と会社計画に対して順調に推移しており、"
                 "直前の売り圧力をこなして決算での好数字が見込める点が評価されました。"
             )
         elif prog_dev is not None and prog_dev >= 0:
             fund_sentence = (
-                f"業績の進捗率乖離は **{prog_dev:+.1f}pt** と巡航ペースを維持しており、"
+                f"業績の進捗率乖離は **{prog_dev:+.1f}pt**{prog_op_note} と巡航ペースを維持しており、"
                 "大きな業績悪化リスクを抑えながら短期の需給変化を狙えるポジションにあります。"
             )
         elif rev_stars >= 4:
@@ -407,15 +430,20 @@ def _build_stock_narrative(
         else:
             fund_sentence = "業績自体は巡航圏内にあるため、ファンダメンタルズのサプライズよりも短期的なチャート形状と値幅妙味を重視したピックアップとなっています。"
     elif strat_id == "C":
-        if rev_stars >= 4 and prog_dev is not None and prog_dev > 0:
+        if disc_headline:
             fund_sentence = (
-                f"四半期進捗率は計画を **{prog_dev:+.1f}pt** 上回る強いペースで推移していますが、"
-                "今回は発表をまたいでリスクを取るのではなく、決算通過後の反応を見てから乗る『戦略C（決算後PEAD）』での待機が適しています。"
+                f"すでに適時開示（『{disc_headline[:50]}』）で好材料が確定しており、"
+                "決算またぎのギャンブルを一切負わずに、大口資金の流入が確認された後から上昇波（PEAD）に乗れるのが最大の強みです。"
             )
-        elif prog_dev is not None and prog_dev < 0:
+        elif isinstance(days, (int, float)) and days < 0:
             fund_sentence = (
-                f"足元の四半期進捗率は **{prog_dev:+.1f}pt** とやや遅れ気味に見えるため、発表前に先回りで買うのは分が悪い場面です。"
-                "だからこそ、実際の本決算・四半期数字と通期見通しで悪材料出尽くしや反転が確認できた後に仕掛ける『戦略C』と相性が良くなります。"
+                "すでに決算発表を通過して悪材料・出尽くし売りのリスクを消化しており、"
+                "25日移動平均線上で堅調に買いが集まっている『後出しじゃんけん（PEAD）』の優位局面です。"
+            )
+        elif rev_stars >= 4 and prog_dev is not None and prog_dev > 0:
+            fund_sentence = (
+                f"四半期進捗率は計画を **{prog_dev:+.1f}pt**{prog_op_note} 上回る強いペースで推移していますが、"
+                "今回は発表をまたいでリスクを取るのではなく、決算通過後の反応を見てから乗る『戦略C（決算後PEAD）』での待機が適しています。"
             )
         else:
             fund_sentence = "決算そのものをギャンブルでまたぐのではなく、発表後の強い資金流入を確認してから初動のトレンドに乗る戦略C向きの銘柄です。"
@@ -504,6 +532,7 @@ def _build_stock_narrative(
 
     # --- 第3段落：売買シナリオ・リスク設計・資金管理 ---
     target_str = format_currency(target)
+    half_str = format_currency(half_target) if half_target else ""
     stop_str = format_currency(stop)
     loss_pct_str = "---"
     if cur_price and stop and cur_price > 0:
@@ -512,34 +541,43 @@ def _build_stock_narrative(
         except Exception:
             pass
 
+    half_guide = f"途中の **{half_str}** 到達時点で半分を利確して逆指値を建値へ引き上げ、" if half_target else ""
     if strat_id == "B":
         action_story = (
-            f"具体的なトレードでは、{edate}の決算発表前までに **目標株価 {target_str}（+{exp_ret}%）** を見据えて仕込み、発表をまたいで上放れを狙います。"
-            f"ただし、思惑と逆行して **損切りライン {stop_str}（{loss_pct_str}）** を明確に割り込んだ場合や、想定外の悪材料が出た場合は躊躇なく撤退してください。"
-            f"想定リターンに対するリスクリワード比は **1 : {rr}** と優れており、期待値の高い勝負ができます。"
+            f"具体的なトレードでは、{edate}の決算発表前までに仕込み、{half_guide}最終 **目標株価 {target_str}（+{exp_ret}%）** への上放れを狙います。"
+            f"ただし、思惑と逆行して **損切りライン {stop_str}（{loss_pct_str}）** を明確に割り込んだ場合や、想定外の悪材料が出た場合は翌寄付きで躊躇なく撤退してください。"
+            f"想定リターンに対するリスクリワード比は **1 : {rr}** と優れています。"
         )
     elif strat_id == "C":
-        action_story = (
-            f"実践上のポイントは、**決算発表前は無理にポジションを持たず、発表後の市場の反応を見極めてから動く**ことです。"
-            f"好決算を確認して上昇トレンドが明確になった押し目でエントリーし、上値メドの **{target_str}（+{exp_ret}%）** を追いかけます。"
-            f"撤退基準の損切りラインは **{stop_str}（{loss_pct_str}）** に置き、リスクリワード比 **1 : {rr}** の計画を崩さずに立ち回ってください。"
-        )
+        if isinstance(days, (int, float)) and days < 0:
+            action_story = (
+                f"すでに決算発表を通過しているため持ち越しギャップリスクはなく、5日線・25日線への初押しや高値更新を確認して順張りエントリーし、"
+                f"{half_guide}上値メドの **{target_str}（+{exp_ret}%）** を追いかけます。"
+                f"撤退基準の損切りラインは **{stop_str}（{loss_pct_str}）** に置き、リスクリワード比 **1 : {rr}** を厳守してください。"
+            )
+        else:
+            action_story = (
+                f"実践上のポイントは、**決算発表前は無理にポジションを持たず、発表後の市場の反応を見極めてから動く**ことです。"
+                f"好決算を確認して上昇トレンドが明確になった押し目でエントリーし、{half_guide}上値メドの **{target_str}（+{exp_ret}%）** を追いかけます。"
+                f"撤退基準の損切りラインは **{stop_str}（{loss_pct_str}）** に置き、リスクリワード比 **1 : {rr}** の計画を崩さずに立ち回ってください。"
+            )
     else:
         action_story = (
-            f"狙い方はシンプルで、決算期待の高まりによる発表前の上昇波を取りに行き、**目標株価 {target_str}（+{exp_ret}%）** への到達、"
+            f"狙い方はシンプルで、決算期待の高まりによる発表前の上昇波を取りに行き、{half_guide}**目標株価 {target_str}（+{exp_ret}%）** への到達、"
             f"または遅くとも決算発表前日の大引けまでに必ず手仕舞います（決算持ち越しは厳禁です）。"
             f"途中で **損切りライン {stop_str}（{loss_pct_str}）** を下回った場合はルール通り撤退し、リスクリワード比 **1 : {rr}** を維持します。"
         )
 
+    gap_cap_note = f"（東証ストップ安1回分の窓開けでも損失が約{plan.get('limit_down_risk', 0):,}円＝元本3%以内に収まるようロット上限を制限済み）" if plan.get("gap_capped") else ""
     if plan["odd_lot"]:
         sizing_story = (
-            f"100万円元本・2%損失ルールで逆算すると、100株単位では最大リスクが約{plan['unit_risk']:,}円となり2万円上限を超えるため、"
-            f"**{plan['shares']:,} 株の単元未満株（ミニ株）**（買付代金 約{plan['cost']:,}円 / 最大許容リスク {plan['risk']:,}円）での調整を推奨します。"
+            f"100万円元本・2%損失ルールで逆算すると、100株単位では最大リスクが超過するため、"
+            f"**{plan['shares']:,} 株の単元未満株（ミニ株）**（買付代金 約{plan['cost']:,}円 / 通常損切りリスク {plan['risk']:,}円）{gap_cap_note}での調整を推奨します。"
         )
     else:
         sizing_story = (
             f"100万円元本の2%損失ルールに当てはめると、**{plan['shares']:,} 株**（買付代金 約{plan['cost']:,}円 / 資金比率 {round(plan['cost'] / 10000, 1)}% / "
-            f"最大許容リスク {plan['risk']:,}円）が適正サイズとなり、通常の単元株取引でそのまま発注できます。"
+            f"最大許容リスク {plan['risk']:,}円）{gap_cap_note}が適正サイズとなり、通常の単元株取引でそのまま発注できます。"
         )
 
     if is_selected:
@@ -555,7 +593,7 @@ def _build_stock_narrative(
     # --- 事後検証スクリプト (tools/note_review_generator.py) 互換の4行トレード設計メモ ---
     odd_lot_suffix = "（単元未満株・ミニ株推奨）" if plan["odd_lot"] else ""
     lines.append(f"> **📌 [{t}] {name} トレード設計メモ**")
-    lines.append(f"> - **決算発表予定日**: **{edate}**（あと **{days} 日**{b_str_memo}） / **総合スコア**: **{score} 点**（{rank}）")
+    lines.append(f"> - **決算発表予定日**: **{edate}**（{days_memo_str}） / **総合スコア**: **{score} 点**（{rank}）")
     lines.append(
         f"> - **現在株価**: {format_currency(cur_price)} ➔ **目標利確株価**: **{target_str}**（想定 **+{exp_ret}%**） / "
         f"**損切りライン**: **{stop_str}**（{loss_pct_str}・RR比 **1:{rr}**）"
@@ -585,7 +623,10 @@ def _format_earnings_date_with_weekday(o: Dict[str, Any]) -> str:
 
     b_days = o.get("business_days_until")
     days = o.get("days_until_earnings", "?")
-    timing = f"東証{b_days}営業日後" if b_days is not None else f"{days}日後"
+    if isinstance(days, (int, float)) and days < 0:
+        timing = f"好決算発表済・{abs(int(days))}日前"
+    else:
+        timing = f"東証{b_days}営業日後" if b_days is not None else f"{days}日後"
     if w_str:
         return f"{edate}（{w_str}・{timing}）"
     return f"{edate}（{timing}）"
@@ -753,10 +794,11 @@ def run_weekly_note_generation(target_days_min: int = 2, target_days_max: int = 
     print("🔍 東証全銘柄から来週決算の注目企業をスクリーニング中...")
     all_opps = auto_screen_upcoming_opportunities(max_results=60, force_refresh=True)
 
-    # 2. 決算1週間前（target_days_min <= days <= target_days_max）にフィルタリング
+    # 2. 決算1週間前（target_days_min <= days <= target_days_max）＋ 真の戦略C（直近7日以内の好決算・上方修正PEAD）を抽出
     target_opps = [
         o for o in all_opps
-        if target_days_min <= o.get("days_until_earnings", 999) <= target_days_max
+        if (target_days_min <= o.get("days_until_earnings", 999) <= target_days_max)
+        or (_get_strategy_id(o) == "C" and -7 <= o.get("days_until_earnings", 999) <= 1)
     ]
 
     # もし1週間前ピンポイントで少ない場合は、直近上位銘柄（0〜14日後）をフォールバックとして採用

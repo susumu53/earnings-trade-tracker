@@ -6,6 +6,7 @@ GitHub Pages (gh-pagesブランチ) ワンクリック自動更新＆デプロ�
 2. 一時worktree経由で ./web を gh-pages ブランチへコミット＆Push
 """
 
+import glob
 import os
 import shutil
 import subprocess
@@ -27,20 +28,43 @@ if BASE_DIR not in sys.path:
 from tools.export_dashboard import export_dashboard_data
 
 
+def resolve_git_exe() -> str:
+    found = shutil.which("git")
+    if found:
+        return found
+    candidates = [
+        r"C:\Program Files\Git\cmd\git.exe",
+        r"C:\Program Files\Git\bin\git.exe",
+        r"C:\Program Files (x86)\Git\cmd\git.exe",
+    ]
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if local_app:
+        candidates.append(os.path.join(local_app, "Programs", "Git", "cmd", "git.exe"))
+        candidates.extend(sorted(glob.glob(os.path.join(local_app, "GitHubDesktop", "app-*", "resources", "app", "git", "cmd", "git.exe")), reverse=True))
+    for c in candidates:
+        if os.path.exists(c):
+            return c
+    return "git"
+
+
+GIT_EXE = resolve_git_exe()
+
+
 def run_git(args, cwd=BASE_DIR):
-    res = subprocess.run(["git"] + args, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    res = subprocess.run([GIT_EXE] + args, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if res.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed:\n{res.stderr}")
     return res.stdout.strip()
 
 
-def deploy_to_gh_pages():
-    export_dashboard_data()
+def deploy_to_gh_pages(skip_export: bool = False):
+    if not skip_export:
+        export_dashboard_data()
 
     web_dir = os.path.join(BASE_DIR, "web")
     wt_dir = os.path.join(tempfile.gettempdir(), "ett_gh_pages_deploy")
     if os.path.exists(wt_dir):
-        subprocess.run(["git", "worktree", "remove", "--force", wt_dir], cwd=BASE_DIR, capture_output=True)
+        subprocess.run([GIT_EXE, "worktree", "remove", "--force", wt_dir], cwd=BASE_DIR, capture_output=True)
         shutil.rmtree(wt_dir, ignore_errors=True)
 
     print("\n🚀 GitHub Pages (gh-pagesブランチ) へデプロイ中...")
@@ -71,9 +95,9 @@ def deploy_to_gh_pages():
         print("✅ GitHub Pages の更新が完了しました！")
         print("   URL: https://susumu53.github.io/earnings-trade-tracker/")
     finally:
-        subprocess.run(["git", "worktree", "remove", "--force", wt_dir], cwd=BASE_DIR, capture_output=True)
+        subprocess.run([GIT_EXE, "worktree", "remove", "--force", wt_dir], cwd=BASE_DIR, capture_output=True)
         shutil.rmtree(wt_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":
-    deploy_to_gh_pages()
+    deploy_to_gh_pages(skip_export=("--skip-export" in sys.argv))

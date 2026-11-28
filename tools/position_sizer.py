@@ -43,6 +43,41 @@ class PositionResult:
     risk_exceeded: bool = False
     odd_lot_shares: int = 0
     odd_lot_risk: float = 0.0
+    gap_capped: bool = False
+    limit_down_risk: float = 0.0
+
+
+def get_tse_price_limit(price: float) -> float:
+    """東証の基準値段に対する1日の制限値幅（ストップ安幅・円）を返す"""
+    if price < 100:
+        return 30.0
+    if price < 200:
+        return 50.0
+    if price < 500:
+        return 80.0
+    if price < 700:
+        return 100.0
+    if price < 1000:
+        return 150.0
+    if price < 1500:
+        return 300.0
+    if price < 2000:
+        return 400.0
+    if price < 3000:
+        return 500.0
+    if price < 5000:
+        return 700.0
+    if price < 7000:
+        return 1000.0
+    if price < 10000:
+        return 1500.0
+    if price < 15000:
+        return 3000.0
+    if price < 20000:
+        return 4000.0
+    if price < 30000:
+        return 5000.0
+    return 7000.0
 
 
 def calculate_position(
@@ -52,33 +87,36 @@ def calculate_position(
     stop_loss_price: float,
     target_price: float,
     leverage: float = 1.0,
-    unit_shares: int = 100
+    unit_shares: int = 100,
+    strategy: str = "A",
+    gap_risk_cap_pct: float = 3.0,
 ) -> PositionResult:
     """
-    ポジションサイズを計算する
-
-    Args:
-        total_capital: 総資金（円）
-        risk_per_trade_pct: 1トレードあたりの最大リスク（%）
-        entry_price: エントリー価格
-        stop_loss_price: 損切り価格
-        target_price: 利確目標価格
-        leverage: レバレッジ倍率
-        unit_shares: 単元株数（通常100株、ミニ株なら1株）
-
-    Returns:
-        PositionResult: 計算結果
+    ポジションサイズを計算する。
+    戦略B（決算またぎ）の場合は通常の逆指値幅（2%ルール）に加え、
+    東証制限値幅（ストップ安1回分の窓開け）を被弾しても総資産の `gap_risk_cap_pct`（デフォルト3.0%）
+    以内に収まるよう株数上限を強制キャップし、ギャップダウン一撃退場を防止する。
     """
-    # 1. 最大損失額
+    # 1. 最大損失額（通常逆指値ベース）
     max_loss = total_capital * (risk_per_trade_pct / 100)
 
     # 2. 損切り幅（1株あたり）
     stop_loss_width = abs(entry_price - stop_loss_price)
     if stop_loss_width == 0:
-        stop_loss_width = entry_price * 0.05  # デフォルト5%
+        stop_loss_width = entry_price * 0.05
 
     # 3. 最大株数（1株単位の厳密解）
     exact_shares = max_loss / stop_loss_width
+    gap_capped = False
+    tse_limit = get_tse_price_limit(entry_price)
+
+    if str(strategy or "A").strip().upper() == "B" and tse_limit > 0:
+        max_gap_loss = total_capital * (gap_risk_cap_pct / 100)
+        max_gap_shares = max_gap_loss / tse_limit
+        if max_gap_shares < exact_shares:
+            exact_shares = max_gap_shares
+            gap_capped = True
+
     odd_lot_shares = max(1, int(exact_shares))
     odd_lot_risk = round(odd_lot_shares * stop_loss_width, 1)
 
@@ -86,15 +124,15 @@ def calculate_position(
     max_shares_rounded = int(exact_shares // unit_shares) * unit_shares
     risk_exceeded = False
     if max_shares_rounded == 0:
-        # 最低単元株を採用するが、リスクが上限を超えるフラグを立てる
         max_shares_rounded = unit_shares
-        if (max_shares_rounded * stop_loss_width) > max_loss:
+        if (max_shares_rounded * stop_loss_width) > max_loss or gap_capped:
             risk_exceeded = True
+
+    effective_shares_for_gap = odd_lot_shares if risk_exceeded else max_shares_rounded
+    limit_down_risk = round(effective_shares_for_gap * tse_limit, 1)
 
     # 4. ポジションサイズ
     position_size = max_shares_rounded * entry_price
-
-    # 5. レバレッジ適用時の実質ポジション
     leverage_position = position_size
 
     # 6. 実際のリスク
@@ -113,7 +151,9 @@ def calculate_position(
         leverage_position=leverage_position,
         risk_exceeded=risk_exceeded,
         odd_lot_shares=odd_lot_shares,
-        odd_lot_risk=odd_lot_risk
+        odd_lot_risk=odd_lot_risk,
+        gap_capped=gap_capped,
+        limit_down_risk=limit_down_risk,
     )
 
 
