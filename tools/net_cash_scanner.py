@@ -50,6 +50,7 @@ WEB_DATA_DIR = os.path.join(BASE_DIR, "web", "data")
 
 RAW_CACHE_PATH = os.path.join(DATA_DIR, "net_cash_raw_cache.json")
 WEB_JSON_PATH = os.path.join(WEB_DATA_DIR, "net_cash_stocks.json")
+WEB_CHARTS_JSON_PATH = os.path.join(WEB_DATA_DIR, "net_cash_charts.json")
 CSV_OUT_PATH = os.path.join(REPORTS_DIR, "net_cash_stocks_all.csv")
 XLSX_OUT_PATH = os.path.join(REPORTS_DIR, "net_cash_stocks_all.xlsx")
 
@@ -454,8 +455,83 @@ def scan_all_tse_net_cash_stocks(
     }
 
 
-def export_net_cash_outputs(result: Dict[str, Any]) -> Dict[str, str]:
-    """Web公開用JSON、Excel用UTF-8 BOM付きCSV、3シート構成Excelを一括出力"""
+def export_net_cash_charts(stocks: List[Dict[str, Any]], chunk_size: int = 40) -> str:
+    """
+    実質ネットキャッシュ該当全銘柄の6ヶ月日足OHLCVデータを一括取得し、
+    CORSプロキシ不要でGitHub Pages上から0msでチャート描画できる軽量JSON (web/data/net_cash_charts.json) を出力する。
+    形式: { "7034": [["2026-06-01", 250.0, 260.0, 248.0, 255.0, 12000], ...], ... }
+    """
+    import yfinance as yf
+
+    os.makedirs(WEB_DATA_DIR, exist_ok=True)
+    codes = [str(r["code"]).strip() for r in stocks if r.get("code")]
+    charts_map: Dict[str, List[List[Any]]] = {}
+
+    if not codes:
+        with open(WEB_CHARTS_JSON_PATH, "w", encoding="utf-8") as f:
+            json.dump(charts_map, f, ensure_ascii=False, separators=(",", ":"))
+        return WEB_CHARTS_JSON_PATH
+
+    print(f"[net_cash] 該当 {len(codes)} 社の6ヶ月日足チャートデータを一括事前キャッシュ中...")
+    for i in range(0, len(codes), chunk_size):
+        batch_codes = codes[i:i + chunk_size]
+        syms = [f"{c}.T" for c in batch_codes]
+        try:
+            df = yf.download(
+                syms,
+                period="6mo",
+                interval="1d",
+                group_by="ticker",
+                progress=False,
+                threads=True,
+            )
+        except Exception as e:
+            print(f"  [警告] チャートバッチ取得エラー ({i}〜): {e}")
+            continue
+
+        if df is None or df.empty:
+            continue
+
+        is_multi = hasattr(df.columns, "levels") and len(df.columns.levels) >= 2
+        for c in batch_codes:
+            sym = f"{c}.T"
+            try:
+                sub = df[sym] if is_multi else df
+                sub = sub.dropna(subset=["Close"])
+                if sub.empty:
+                    continue
+                candles: List[List[Any]] = []
+                for idx_dt, row in sub.iterrows():
+                    cl = _safe_float(row.get("Close"))
+                    if cl is None or cl <= 0:
+                        continue
+                    op = _safe_float(row.get("Open")) or cl
+                    hi = _safe_float(row.get("High")) or cl
+                    lo = _safe_float(row.get("Low")) or cl
+                    vo = _safe_float(row.get("Volume")) or 0.0
+                    d_str = idx_dt.strftime("%Y-%m-%d") if hasattr(idx_dt, "strftime") else str(idx_dt)[:10]
+                    candles.append([
+                        d_str,
+                        round(op, 1),
+                        round(hi, 1),
+                        round(lo, 1),
+                        round(cl, 1),
+                        int(round(vo)),
+                    ])
+                if candles:
+                    charts_map[c] = candles
+            except Exception:
+                continue
+
+    with open(WEB_CHARTS_JSON_PATH, "w", encoding="utf-8") as f:
+        json.dump(charts_map, f, ensure_ascii=False, separators=(",", ":"))
+    size_kb = os.path.getsize(WEB_CHARTS_JSON_PATH) / 1024.0
+    print(f"[net_cash] チャートキャッシュ出力完了: {len(charts_map)}/{len(codes)} 社 ({size_kb:.1f} KB)")
+    return WEB_CHARTS_JSON_PATH
+
+
+def export_net_cash_outputs(result: Dict[str, Any], include_charts: bool = True) -> Dict[str, str]:
+    """Web公開用JSON（一覧＋日足チャート）、Excel用UTF-8 BOM付きCSV、3シート構成Excelを一括出力"""
     os.makedirs(WEB_DATA_DIR, exist_ok=True)
     os.makedirs(REPORTS_DIR, exist_ok=True)
 
@@ -463,6 +539,9 @@ def export_net_cash_outputs(result: Dict[str, Any]) -> Dict[str, str]:
         json.dump(result, f, ensure_ascii=False, separators=(",", ":"))
 
     stocks = result.get("stocks", [])
+    charts_path = WEB_CHARTS_JSON_PATH
+    if include_charts:
+        charts_path = export_net_cash_charts(stocks)
     headers_ja = [
         ("順位", lambda i, r: i),
         ("コード", lambda i, r: r["code"]),
@@ -526,6 +605,7 @@ def export_net_cash_outputs(result: Dict[str, Any]) -> Dict[str, str]:
 
     return {
         "web_json": WEB_JSON_PATH,
+        "web_charts_json": charts_path,
         "csv": CSV_OUT_PATH,
         "xlsx": XLSX_OUT_PATH,
     }

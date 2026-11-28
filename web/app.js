@@ -10,6 +10,7 @@ let currentOpportunities = [];
 let currentChartData = null;
 let staticDashboardData = null;
 let tseMasterMap = null;
+let netCashChartsCache = null;
 let isStaticMode = false;
 
 const STORAGE_RECORDS_KEY = 'ett_records_v1';
@@ -83,6 +84,21 @@ async function ensureTseMasterLoaded() {
   }
   tseMasterMap = {};
   return tseMasterMap;
+}
+
+async function ensureNetCashChartsLoaded() {
+  if (netCashChartsCache) return netCashChartsCache;
+  try {
+    const res = await fetch(`./data/net_cash_charts.json?t=${Date.now()}`, { cache: 'no-store' });
+    if (res.ok) {
+      netCashChartsCache = await res.json();
+      return netCashChartsCache;
+    }
+  } catch (e) {
+    console.warn('net_cash_charts.json load skipped:', e);
+  }
+  netCashChartsCache = {};
+  return netCashChartsCache;
 }
 
 function enableStaticMode(data) {
@@ -454,10 +470,11 @@ async function getStockBundleStaticOrLive(tickerInput) {
   const mEntry = master[code] || null; // [name, sector, earnings_date]
   const oppMatch = (staticDashboardData?.opportunities || []).find(o => normalizeCode(o.ticker) === code);
   const recMatch = allRecords.find(r => normalizeCode(r.ticker) === code);
+  const ncMatch = (netCashPayload?.stocks || []).find(s => normalizeCode(s.code) === code);
   const cachedChart = staticDashboardData?.charts?.[code];
 
-  const resolvedName = oppMatch?.name || cachedChart?.name || (mEntry ? mEntry[0] : '') || recMatch?.name || code;
-  const resolvedSector = oppMatch?.sector || (mEntry ? mEntry[1] : '') || recMatch?.sector || '一般';
+  const resolvedName = oppMatch?.name || ncMatch?.name || cachedChart?.name || (mEntry ? mEntry[0] : '') || recMatch?.name || code;
+  const resolvedSector = oppMatch?.sector || ncMatch?.sector || (mEntry ? mEntry[1] : '') || recMatch?.sector || '一般';
   const resolvedEarnings = oppMatch?.earnings_date || cachedChart?.earnings_date || (mEntry ? mEntry[2] : '') || recMatch?.earnings_date || '';
 
   // 1. 事前キャッシュ済みの6ヶ月日足がある場合は即座に高精度データを構築（0ms・プロキシ不要）
@@ -473,6 +490,32 @@ async function getStockBundleStaticOrLive(tickerInput) {
       bundle.liveData.revision_probability = oppMatch.revision_probability || bundle.liveData.revision_probability;
       bundle.liveData.earnings_growth = oppMatch.earnings_growth;
       bundle.liveData.consensus_status = (oppMatch.revision_stars >= 4) ? '上振れ期待' : '中立';
+    }
+    return bundle;
+  }
+
+  // 1b. 実質ネットキャッシュ株の事前キャッシュ日足 (data/net_cash_charts.json) を確認（0ms・プロキシ不要）
+  const ncCharts = await ensureNetCashChartsLoaded();
+  const ncTuples = ncCharts?.[code];
+  if (Array.isArray(ncTuples) && ncTuples.length > 0) {
+    const rawFromTuples = ncTuples.map(t => ({
+      date: t[0],
+      open: t[1],
+      high: t[2],
+      low: t[3],
+      close: t[4],
+      volume: t[5]
+    }));
+    const bundle = computeTechnicalBundleFromRaw(
+      code,
+      resolvedName,
+      resolvedSector,
+      resolvedEarnings,
+      rawFromTuples
+    );
+    if (staticDashboardData) {
+      if (!staticDashboardData.charts) staticDashboardData.charts = {};
+      staticDashboardData.charts[code] = bundle.chartData;
     }
     return bundle;
   }

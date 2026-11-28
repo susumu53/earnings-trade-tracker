@@ -18,6 +18,7 @@ from tools.net_cash_scanner import (
     is_excluded_financial_company,
     evaluate_net_cash_metrics,
     export_net_cash_outputs,
+    export_net_cash_charts,
 )
 
 
@@ -70,6 +71,18 @@ class TestNetCashScanner(unittest.TestCase):
         self.assertTrue(rec["is_debt_free"])
         self.assertTrue(rec["is_profitable"])
         self.assertAlmostEqual(rec["dividend_yield_pct"], 3.33, places=2)
+
+    def test_4_net_cash_chart_precache_export(self):
+        """実質ネットキャッシュ銘柄の6ヶ月日足データが6要素タプル配列でキャッシュ出力されること"""
+        import json
+        chart_path = export_net_cash_charts([{"code": "7034"}, {"code": "9872"}])
+        self.assertTrue(os.path.exists(chart_path))
+        with open(chart_path, "r", encoding="utf-8") as f:
+            c_map = json.load(f)
+        self.assertIn("7034", c_map)
+        self.assertGreater(len(c_map["7034"]), 60)
+        first_bar = c_map["7034"][0]
+        self.assertEqual(len(first_bar), 6)  # [date, open, high, low, close, volume]
 
 
 if __name__ == "__main__":
