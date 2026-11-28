@@ -96,11 +96,26 @@ def calculate_risk_reward(current_price: float, target_price: float, stop_loss: 
     }
 
 
-def query_historical_pattern_stats(technical_pattern: str, min_progress_rate: float = 0.0) -> Dict[str, Any]:
+def query_historical_pattern_stats(
+    technical_pattern: str,
+    min_progress_rate: float = 0.0,
+    prior_weight: float = 5.0
+) -> Dict[str, Any]:
     """
     過去データベースから同一テクニカルパターンおよび業績帯の実績勝率・平均リターンを検索。
-    次の決算シーズン予測に過去の蓄積データをフィードバックする。
+    P3-2: ベイズ平滑化（Prior Weight縮小法）により、サンプル数が少ない場合の過剰な歪み
+    （例: 1勝0敗で勝率100%になり+5点加点される問題）を抑止する。
+
+    式:
+        Smoothed Win Rate = (win_count + prior_weight * base_win_rate) / (total_count + prior_weight)
     """
+    pattern_info = TECHNICAL_PATTERNS.get(technical_pattern, {
+        "base_win_rate": 0.60,
+        "typical_gain": 15.0
+    })
+    base_win_rate = pattern_info.get("base_win_rate", 0.60)
+    typical_gain = pattern_info.get("typical_gain", 15.0)
+
     try:
         conn = get_connection()
         cursor = conn.cursor()
@@ -110,6 +125,7 @@ def query_historical_pattern_stats(technical_pattern: str, min_progress_rate: fl
             SELECT 
                 COUNT(*) as total_count,
                 SUM(CASE WHEN r.win_loss = 'WIN' THEN 1 ELSE 0 END) as win_count,
+                SUM(r.max_gain_pct) as sum_max_gain,
                 AVG(r.max_gain_pct) as avg_max_gain,
                 AVG(r.actual_return_pct) as avg_actual_return
             FROM predictions p
@@ -120,26 +136,34 @@ def query_historical_pattern_stats(technical_pattern: str, min_progress_rate: fl
         conn.close()
 
         if row and row["total_count"] > 0:
-            win_rate = round((row["win_count"] / row["total_count"]) * 100, 1)
-            avg_gain = round(row["avg_max_gain"] or 0.0, 1)
+            total_count = row["total_count"]
+            win_count = row["win_count"] or 0
+            raw_win_rate = (win_count / total_count) * 100.0
+
+            # ベイズ平滑化（Prior Weight縮小法: 擬似カウントk件を事前勝率に割り当て）
+            k = prior_weight
+            smoothed_win_rate = ((win_count + k * base_win_rate) / (total_count + k)) * 100.0
+
+            # 平均リターンも平滑化
+            sum_gain = row["sum_max_gain"] if row["sum_max_gain"] is not None else (typical_gain * total_count)
+            smoothed_gain = (sum_gain + k * typical_gain) / (total_count + k)
+
             return {
-                "sample_count": row["total_count"],
-                "win_rate": win_rate,
-                "avg_gain": avg_gain,
-                "data_source": "historical_db"
+                "sample_count": total_count,
+                "raw_win_rate": round(raw_win_rate, 1),
+                "win_rate": round(smoothed_win_rate, 1),
+                "avg_gain": round(smoothed_gain, 1),
+                "data_source": "historical_db_bayesian"
             }
     except Exception as e:
         pass
 
     # 過去データがまだ蓄積されていない場合の基準モデル値（デフォルト）
-    pattern_info = TECHNICAL_PATTERNS.get(technical_pattern, {
-        "base_win_rate": 0.60,
-        "typical_gain": 15.0
-    })
     return {
         "sample_count": 0,
-        "win_rate": round(pattern_info["base_win_rate"] * 100, 1),
-        "avg_gain": pattern_info["typical_gain"],
+        "raw_win_rate": round(base_win_rate * 100, 1),
+        "win_rate": round(base_win_rate * 100, 1),
+        "avg_gain": typical_gain,
         "data_source": "default_prior"
     }
 

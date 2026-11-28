@@ -9,8 +9,8 @@
 """
 
 import math
-from datetime import date, timedelta
-from typing import List, Set
+from datetime import date, datetime, timedelta
+from typing import List, Optional, Set
 
 
 def get_vernal_equinox_day(year: int) -> int:
@@ -129,3 +129,55 @@ def get_tse_business_days_between(start_date: date, end_date: date) -> int:
             count += 1
         cur += timedelta(days=1)
     return count
+
+
+def get_previous_tse_trading_day(target_date: date) -> date:
+    """target_date より前（target_date自身は含まない）の直近の東証営業日を返す"""
+    cur = target_date - timedelta(days=1)
+    while not is_tse_trading_day(cur):
+        cur -= timedelta(days=1)
+    return cur
+
+
+def get_next_tse_trading_day(target_date: date) -> date:
+    """target_date より後（target_date自身は含まない）の直近の東証営業日を返す"""
+    cur = target_date + timedelta(days=1)
+    while not is_tse_trading_day(cur):
+        cur += timedelta(days=1)
+    return cur
+
+
+# 大引け(15:30)後、データ配信に反映されるまでの余裕を見た判定時刻
+_CLOSE_DATA_READY_HOUR = 16
+_CLOSE_DATA_READY_MINUTE = 0
+
+
+def get_latest_closed_tse_session(now: Optional[datetime] = None) -> date:
+    """
+    「終値が確定・配信済みであるべき」最新の東証営業日を返す（日本時間基準）。
+    - 当日が営業日かつ16:00以降 → 当日
+    - それ以外 → 直前の営業日
+    株価キャッシュの鮮度判定に使用する。
+    """
+    if now is None:
+        now = datetime.now()
+    today = now.date()
+    ready = (now.hour, now.minute) >= (_CLOSE_DATA_READY_HOUR, _CLOSE_DATA_READY_MINUTE)
+    if is_tse_trading_day(today) and ready:
+        return today
+    return get_previous_tse_trading_day(today)
+
+
+def is_price_date_fresh(price_date_str: Optional[str], now: Optional[datetime] = None) -> bool:
+    """
+    株価データ基準日（YYYY-MM-DD）が、最新の確定済み東証営業日以降であれば True。
+    フォーマット不正・空の場合は False（＝要再取得）。
+    """
+    if not price_date_str:
+        return False
+    try:
+        pd_date = datetime.strptime(str(price_date_str)[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return False
+    return pd_date >= get_latest_closed_tse_session(now)
+

@@ -30,7 +30,11 @@ from tools.predictor import (
     evaluate_prediction, calculate_wave_targets,
     TECHNICAL_PATTERNS
 )
-from tools.tracker import evaluate_and_record_result
+from tools.tracker import (
+    evaluate_and_record_result,
+    simulate_strategy_execution,
+    auto_evaluate_prediction
+)
 from tools.analyzer import generate_season_analysis, generate_markdown_report
 from tools.market_data import (
     fetch_stock_live_data,
@@ -113,14 +117,54 @@ class EarningsTradeHandler(SimpleHTTPRequestHandler):
                 self._send_json({"success": False, "error": str(e)}, status=500)
             return
 
-        # 3. 決算後1週間の実績株価自動取得
+        # 3. 決算後/戦略別の実績株価自動取得・シミュレーション
         elif path == "/api/stock/post-earnings":
             ticker = query.get("ticker", [""])[0]
             date_str = query.get("date", [""])[0]
+            pred_id_raw = query.get("pred_id", [""])[0]
+            strategy_val = query.get("strategy", [""])[0]
+
             if not ticker or not date_str:
                 self._send_json({"success": False, "error": "銘柄コードと決算日を指定してください。"}, status=400)
                 return
             try:
+                # pred_id がある場合、または strategy が指定されている場合は精密シミュレーションを実行
+                if pred_id_raw:
+                    pred = get_prediction_by_id(int(pred_id_raw))
+                    if pred:
+                        sim = simulate_strategy_execution(
+                            ticker=pred["ticker"],
+                            pick_date=pred["pick_date"],
+                            earnings_date=pred["earnings_date"],
+                            target_price=float(pred["target_price"]),
+                            stop_loss=float(pred["stop_loss"]),
+                            strategy=pred.get("strategy") or strategy_val or "A",
+                            current_price=float(pred["current_price"])
+                        )
+                        if sim.get("status") == "pending_entry":
+                            self._send_json({"success": False, "error": sim.get("message")}, status=400)
+                            return
+                        res_data = {
+                            "ticker": sim["ticker"],
+                            "earnings_actual_date": date_str,
+                            "post_open_price": sim["post_open_price"],
+                            "week_high_price": sim["max_high_price"],
+                            "week_low_price": sim["min_low_price"],
+                            "week_close_price": sim["exit_price"],
+                            "trading_days_counted": sim["trading_days_counted"],
+                            "strategy": sim["strategy"],
+                            "entry_date": sim["entry_date"],
+                            "entry_price": sim["entry_price"],
+                            "exit_date": sim["exit_date"],
+                            "exit_price": sim["exit_price"],
+                            "exit_reason": sim["exit_reason"],
+                            "win_loss": sim["win_loss"],
+                            "actual_return_pct": sim["actual_return_pct"]
+                        }
+                        self._send_json({"success": True, "data": res_data})
+                        return
+
+                # 従来のフォールバック
                 res_data = fetch_post_earnings_result(ticker, date_str)
                 self._send_json({"success": True, "data": res_data})
             except Exception as e:
@@ -248,7 +292,7 @@ class EarningsTradeHandler(SimpleHTTPRequestHandler):
             return
 
 
-        # 決算後1週間結果登録
+        # 決算後/戦略別結果登録（手動および自動シミュレーション結果保存）
         elif path == "/api/results":
             res = evaluate_and_record_result(
                 prediction_id=int(body["prediction_id"]),
@@ -258,9 +302,28 @@ class EarningsTradeHandler(SimpleHTTPRequestHandler):
                 week_low_price=float(body["week_low_price"]),
                 week_close_price=float(body["week_close_price"]),
                 earnings_result_type=body.get("earnings_result_type", ""),
-                review_notes=body.get("review_notes", "")
+                review_notes=body.get("review_notes", ""),
+                strategy=body.get("strategy"),
+                entry_date=body.get("entry_date"),
+                entry_price=float(body["entry_price"]) if body.get("entry_price") is not None else None,
+                exit_date=body.get("exit_date"),
+                exit_price=float(body["exit_price"]) if body.get("exit_price") is not None else None,
+                exit_reason=body.get("exit_reason")
             )
             self._send_json({"success": True, "result": res})
+            return
+
+        # 予測IDから全自動で日足シミュレーション＆結果保存を行うエンドポイント
+        elif path == "/api/results/simulate":
+            pred_id = int(body.get("prediction_id", 0))
+            if not pred_id:
+                self._send_json({"success": False, "error": "prediction_id が必要です。"}, status=400)
+                return
+            try:
+                res = auto_evaluate_prediction(pred_id, review_notes=body.get("review_notes", ""))
+                self._send_json({"success": True, "result": res})
+            except Exception as e:
+                self._send_json({"success": False, "error": str(e)}, status=500)
             return
 
         # DBクリア（本番用リセット）

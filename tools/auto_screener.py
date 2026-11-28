@@ -24,12 +24,12 @@ from typing import List, Dict, Any, Optional
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 try:
-    from tools.market_data import fetch_stock_live_data, normalize_ticker
+    from tools.market_data import fetch_stock_live_data, normalize_ticker, get_market_regime
     from tools.predictor import query_historical_pattern_stats
     from tools.earnings_scanner import scan_earnings_dates_bulk
     from tools.calendar_util import is_tse_trading_day, get_tse_business_days_between
 except ImportError:
-    from market_data import fetch_stock_live_data, normalize_ticker
+    from market_data import fetch_stock_live_data, normalize_ticker, get_market_regime
     from predictor import query_historical_pattern_stats
     from earnings_scanner import scan_earnings_dates_bulk
     from calendar_util import is_tse_trading_day, get_tse_business_days_between
@@ -191,10 +191,10 @@ def evaluate_strategy_a(data: Dict[str, Any], days_until: int, business_days_unt
     }
 
 
-def evaluate_strategy_b(data: Dict[str, Any], days_until: int) -> Dict[str, Any]:
+def evaluate_strategy_b(data: Dict[str, Any], days_until: int, business_days_until: Optional[int] = None) -> Dict[str, Any]:
     """
     戦略B: 決算またぎ上方修正型（ストップ高・サプライズ狙い）の適性スコアリング（100点満点）
-    - 狙い: 決算直前（0〜3日前）に仕込み、好決算・上方修正で翌日のストップ高を狙う
+    - 狙い: 決算直前（東証1〜2営業日前）に仕込み、好決算・上方修正で翌日のストップ高を狙う
     """
     current_price = data["current_price"]
     exp_return = data["expected_return_pct"]
@@ -207,18 +207,23 @@ def evaluate_strategy_b(data: Dict[str, Any], days_until: int) -> Dict[str, Any]
     market_cap = data.get("market_cap", 0)
     cap_oku = market_cap / 100_000_000
 
+    if business_days_until is None:
+        business_days_until = max(0, int(round(days_until * 5 / 7)))
+
     score = 0.0
     breakdown = {}
 
-    # ① タイミング評価 (最大25点) - 0〜3日前の直前が最良
-    if 0 <= days_until <= 2:
-        timing_score = 25.0  # 直前仕込み局面
-    elif 3 <= days_until <= 5:
-        timing_score = 18.0
-    elif 6 <= days_until <= 9:
-        timing_score = 10.0
+    # ① タイミング評価 (最大25点) - 東証の実稼働営業日ベースで判定（直前1〜2営業日が最良）
+    if business_days_until in (0, 1):
+        timing_score = 25.0  # 直前仕込み局面（翌日または当日またぎ）
+    elif business_days_until == 2:
+        timing_score = 20.0  # 絶好の仕込みタイミング
+    elif business_days_until == 3:
+        timing_score = 14.0
+    elif 4 <= business_days_until <= 6:
+        timing_score = 8.0
     else:
-        timing_score = 5.0   # 10日以上前はまだ早い
+        timing_score = 3.0   # 7営業日以上前はまたぎ仕込みとしては早すぎる
     score += timing_score
     breakdown["timing"] = timing_score
 
@@ -253,7 +258,7 @@ def evaluate_strategy_b(data: Dict[str, Any], days_until: int) -> Dict[str, Any]
     score += cap_score
     breakdown["market_cap"] = cap_score
 
-    # ④ 出来高の強さ (最大15点) - 大口の本格買い
+    # ④ 出来高の強さ (最大15点) - 大口の本格買い（非重複出来高比率）
     if volume_ratio >= 1.8:
         vol_score = 15.0
     elif volume_ratio >= 1.3:
@@ -281,6 +286,9 @@ def evaluate_strategy_b(data: Dict[str, Any], days_until: int) -> Dict[str, Any]
     # ⑥ 業績成長率 & 上方修正期待度（progress_calculator連動）
     rev_stars = data.get("revision_stars", 3)
     e_growth = data.get("earnings_growth")
+    prog_dev = data.get("progress_deviation")
+    surp = data.get("surprise_pct")
+
     fundamental_score = 0.0
     if rev_stars == 5:
         fundamental_score = 15.0  # 業績成長最有力
@@ -292,13 +300,21 @@ def evaluate_strategy_b(data: Dict[str, Any], days_until: int) -> Dict[str, Any]
         fundamental_score = 0.0
     elif rev_stars <= 1:
         fundamental_score = -15.0 # 減益下方修正リスク（決算またぎ厳禁ペナルティ）
+
+    # 進捗率大幅超過またはコンセンサス上振れの追加ボーナス/ペナルティ
+    if prog_dev is not None:
+        if prog_dev >= 8.0:
+            fundamental_score += 5.0
+        elif prog_dev <= -5.0:
+            fundamental_score -= 5.0
+
     score += fundamental_score
     breakdown["fundamentals"] = fundamental_score
 
     score = max(10.0, min(99.0, round(score, 1)))
 
     reasons = [
-        f"決算まであと{days_until}日（決算またぎ直前局面）",
+        f"決算まであと{days_until}日（東証{business_days_until}営業日後・決算またぎ直前局面）",
         f"形状: {pattern}（強い上昇モメンタム）",
     ]
     if current_price >= ma25 >= ma75:
@@ -309,7 +325,9 @@ def evaluate_strategy_b(data: Dict[str, Any], days_until: int) -> Dict[str, Any]
         reasons.append(f"時価総額 {int(cap_oku):,}億円（中大型安定ゾーン）")
     if rev_stars >= 4:
         reasons.append(f"業績成長判定 {data.get('revision_probability', '')}")
-    if e_growth is not None:
+    if prog_dev is not None:
+        reasons.append(f"四半期進捗率乖離 {prog_dev:+.1f}pt（上方修正期待）" if prog_dev > 0 else f"四半期進捗率乖離 {prog_dev:+.1f}pt（遅延懸念）")
+    elif e_growth is not None:
         reasons.append(f"純利益成長率 {e_growth:+.1f}%")
 
     return {
@@ -317,16 +335,16 @@ def evaluate_strategy_b(data: Dict[str, Any], days_until: int) -> Dict[str, Any]
         "strategy_id": "B",
         "strategy_name": "戦略B: 決算またぎ上方修正",
         "badge": "決算またぎ本命",
-        "action_plan": f"🎯 上方修正ストップ高狙い！決算発表（あと{days_until}日）をまたいで勝負",
+        "action_plan": f"🎯 上方修正ストップ高狙い！決算発表（あと{days_until}日・東証{business_days_until}営業日）をまたいで勝負",
         "reasons": reasons,
         "breakdown": breakdown
     }
 
 
-def evaluate_strategy_c(data: Dict[str, Any], days_until: int) -> Dict[str, Any]:
+def evaluate_strategy_c(data: Dict[str, Any], days_until: int, business_days_until: Optional[int] = None) -> Dict[str, Any]:
     """
     戦略C: 決算後PEAD型（発表後ドリフト・安全追随）の適性スコアリング（100点満点）
-    - 狙い: 決算発表直後（0〜3日以内）に好決算＋大出来高で急騰した銘柄の初押しや追随を狙う
+    - 狙い: 決算発表直後（0〜3営業日以内）に好決算＋大出来高で急騰した銘柄の初押しや追随を狙う
     """
     current_price = data["current_price"]
     exp_return = data["expected_return_pct"]
@@ -338,27 +356,30 @@ def evaluate_strategy_c(data: Dict[str, Any], days_until: int) -> Dict[str, Any]
     market_cap = data.get("market_cap", 0)
     cap_oku = market_cap / 100_000_000
 
+    if business_days_until is None:
+        business_days_until = max(0, int(round(days_until * 5 / 7)))
+
     score = 0.0
     breakdown = {}
 
-    # ① タイミング評価 (最大30点) - 本日〜2日後が最良
-    if days_until == 0:
-        timing_score = 30.0  # 本日決算発表！即座にリアクション追随
-    elif 1 <= days_until <= 2:
-        timing_score = 22.0  # 発表直前〜直後の転換
-    elif 3 <= days_until <= 5:
+    # ① タイミング評価 (最大30点) - 当日〜2営業日後が最良（発表直後の反応狙い）
+    if business_days_until == 0:
+        timing_score = 30.0  # 本日決算発表局面！即座にリアクション追随
+    elif business_days_until in (1, 2):
+        timing_score = 22.0  # 発表直後の初押し転換
+    elif business_days_until in (3, 4):
         timing_score = 14.0
     else:
         timing_score = 5.0
     score += timing_score
     breakdown["timing"] = timing_score
 
-    # ② 出来高急増 (最大25点) - 発表前後の大商い（機関参入の証拠）
-    if volume_ratio >= 2.5:
+    # ② 出来高急増 (最大25点) - 発表前後の大商い（非重複出来高比率で機関参入を検出）
+    if volume_ratio >= 2.0:
         vol_score = 25.0  # 機関投資家の猛烈な買い増し
-    elif volume_ratio >= 1.8:
+    elif volume_ratio >= 1.5:
         vol_score = 20.0
-    elif volume_ratio >= 1.3:
+    elif volume_ratio >= 1.2:
         vol_score = 12.0
     else:
         vol_score = 0.0
@@ -378,25 +399,39 @@ def evaluate_strategy_c(data: Dict[str, Any], days_until: int) -> Dict[str, Any]
     score += tech_score
     breakdown["technical"] = tech_score
 
-    # ④ 押し目水準 (最大20点) - 乖離が大きすぎない押し目
-    if 2.0 <= bias25 <= 8.0:
+    # ④ 押し目水準 (最大20点) - 乖離が大きすぎない健全な押し目
+    if 1.0 <= bias25 <= 7.0:
         bias_score = 20.0
-    elif 8.0 < bias25 <= 15.0:
+    elif 7.0 < bias25 <= 12.0:
         bias_score = 12.0
-    elif bias25 > 15.0:
+    elif bias25 > 12.0:
         bias_score = 2.0  # やや過熱
     else:
         bias_score = 10.0
     score += bias_score
     breakdown["ma_bias"] = bias_score
 
+    # ⑤ ファンダメンタル・進捗率サプライズ加点（P1-2: PEADドリフトの持続性）
+    rev_stars = data.get("revision_stars", 3)
+    prog_dev = data.get("progress_deviation")
+    surp = data.get("surprise_pct")
+    fund_score = 0.0
+    if rev_stars >= 4 or (prog_dev is not None and prog_dev >= 5.0) or (surp is not None and surp >= 15.0):
+        fund_score = 8.0
+    elif rev_stars <= 1 or (prog_dev is not None and prog_dev <= -5.0):
+        fund_score = -10.0
+    score += fund_score
+    breakdown["fundamentals"] = fund_score
+
     score = max(10.0, min(98.0, round(score, 1)))
 
     reasons = [
-        f"決算発表タイミング（あと{days_until}日）での急変動注目",
-        f"出来高比率 {volume_ratio:.1f}倍（機関投資家の大商い）",
+        f"決算発表タイミング（東証{business_days_until}営業日後・あと{days_until}日）での急変動注目",
+        f"出来高比率 {volume_ratio:.1f}倍（大口資金・機関投資家の流動性）",
         f"ブレイク形状: {pattern}"
     ]
+    if prog_dev is not None and prog_dev > 0:
+        reasons.append(f"進捗率超過 {prog_dev:+.1f}pt（業績サプライズによる持続的ドリフト期待）")
 
     return {
         "score": score,
@@ -409,13 +444,30 @@ def evaluate_strategy_c(data: Dict[str, Any], days_until: int) -> Dict[str, Any]
     }
 
 
-def evaluate_stock_for_earnings_trade(ticker: str, days_until_earnings: int) -> Optional[Dict[str, Any]]:
+def evaluate_stock_for_earnings_trade(
+    ticker: str,
+    days_until_earnings: int,
+    force_refresh: bool = False,
+    allow_stale: bool = False,
+    market_regime: Optional[Dict[str, Any]] = None,
+    earnings_date_override: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
     """
     1銘柄の決算トレード適性を3大戦略（戦略A / 戦略B / 戦略C）で総合評価
+
+    Args:
+        force_refresh: Trueなら株価キャッシュを無視して再取得
+        allow_stale: Falseなら「最新の確定済み東証営業日」より古い株価の銘柄は評価対象外
+        market_regime: 東証全体の地合い辞書（省略時は内部で自動取得）
+        earnings_date_override: JPX公式スケジュール等で判明している決算予定日（YYYY-MM-DD）
     """
     try:
-        data = fetch_stock_live_data(ticker)
+        data = fetch_stock_live_data(ticker, force_refresh=force_refresh)
     except Exception:
+        return None
+
+    price_stale = bool(data.get("price_stale", False))
+    if price_stale and not allow_stale:
         return None
 
     current_price = data["current_price"]
@@ -429,8 +481,13 @@ def evaluate_stock_for_earnings_trade(ticker: str, days_until_earnings: int) -> 
     bias25 = data["ma25_bias_pct"]
     market_cap = data.get("market_cap", 0)
     volume_ratio = data.get("volume_ratio", 1.0)
+    avg_turnover = data.get("avg_turnover_25d", 0)
 
-    e_str = data.get("earnings_date")
+    if earnings_date_override:
+        data["earnings_date"] = earnings_date_override
+    e_str = earnings_date_override or data.get("earnings_date")
+    if not e_str and days_until_earnings is not None:
+        e_str = (date.today() + timedelta(days=days_until_earnings)).strftime("%Y-%m-%d")
     if not e_str:
         return None
 
@@ -438,8 +495,16 @@ def evaluate_stock_for_earnings_trade(ticker: str, days_until_earnings: int) -> 
     if current_price is None or math.isnan(current_price) or current_price <= 0:
         return None
 
+    # 超低位株フィルター: 200円未満の銘柄は1ティック比率過大でATR・損切り計算が歪むため除外
+    if current_price < 200:
+        return None
+
     # 基本足切り: 想定リターン4.0%以上、リスクリワード比1.2以上 (プロ基準)
     if exp_return < 4.0 or rr_ratio < 1.2:
+        return None
+
+    # 流動性フィルター: 25日平均売買代金が5000万円未満は原則足切り（板薄・約定困難リスク排除）
+    if 0 < avg_turnover < 50_000_000:
         return None
 
     # 東証営業日数の計算（決算発表日までの実営業日数）
@@ -451,10 +516,10 @@ def evaluate_stock_for_earnings_trade(ticker: str, days_until_earnings: int) -> 
     except Exception:
         business_days = max(0, int(round(days_until_earnings * 5 / 7)))
 
-    # 3大戦略それぞれのスコアを算出
+    # 3大戦略それぞれのスコアを算出（東証営業日ベース）
     eval_a = evaluate_strategy_a(data, days_until_earnings, business_days_until=business_days)
-    eval_b = evaluate_strategy_b(data, days_until_earnings)
-    eval_c = evaluate_strategy_c(data, days_until_earnings)
+    eval_b = evaluate_strategy_b(data, days_until_earnings, business_days_until=business_days)
+    eval_c = evaluate_strategy_c(data, days_until_earnings, business_days_until=business_days)
 
     # 過去実績勝率のボーナス加点
     hist_stats = query_historical_pattern_stats(pattern)
@@ -467,9 +532,25 @@ def evaluate_stock_for_earnings_trade(ticker: str, days_until_earnings: int) -> 
     elif win_rate < 45.0:
         hist_bonus = -5.0
 
-    eval_a["score"] = max(10.0, min(99.0, round(eval_a["score"] + hist_bonus, 1)))
-    eval_b["score"] = max(10.0, min(99.0, round(eval_b["score"] + hist_bonus, 1)))
-    eval_c["score"] = max(10.0, min(99.0, round(eval_c["score"] + hist_bonus, 1)))
+    # 地合いフィルター（マーケットレジーム補正）
+    if market_regime is None:
+        market_regime = get_market_regime()
+
+    mod_a = market_regime.get("score_modifier_a", 0.0)
+    mod_b = market_regime.get("score_modifier_b", 0.0)
+    mod_c = market_regime.get("score_modifier_c", 0.0)
+
+    # 流動性ボーナス/ペナルティ（5億円以上+3pt、1億円未満-5pt）
+    liquidity_bonus = 0.0
+    turnover_oku = avg_turnover / 100_000_000 if avg_turnover > 0 else 0.0
+    if avg_turnover >= 500_000_000:
+        liquidity_bonus = 3.0
+    elif 0 < avg_turnover < 100_000_000:
+        liquidity_bonus = -5.0
+
+    eval_a["score"] = max(10.0, min(99.0, round(eval_a["score"] + hist_bonus + mod_a + liquidity_bonus, 1)))
+    eval_b["score"] = max(10.0, min(99.0, round(eval_b["score"] + hist_bonus + mod_b + liquidity_bonus, 1)))
+    eval_c["score"] = max(10.0, min(99.0, round(eval_c["score"] + hist_bonus + mod_c + liquidity_bonus, 1)))
 
     # 最適戦略（プライマリ戦略）を決定
     # 日数に基づく自然な優先度付け（7〜14日後はA優先、0〜2日後はBまたはC優先）
@@ -492,6 +573,16 @@ def evaluate_stock_for_earnings_trade(ticker: str, days_until_earnings: int) -> 
     else:
         rank = "C (中立)"
 
+    extra_reasons = []
+    if price_stale:
+        extra_reasons.append(f"⚠️ 株価データが最新ではありません（基準日: {data.get('price_date', '不明')}）。発注前に現値を確認してください")
+    if market_regime.get("warning"):
+        extra_reasons.append(market_regime["warning"])
+    if turnover_oku >= 5.0:
+        extra_reasons.append(f"売買代金 {turnover_oku:.1f}億円/日（流動性十分・大口参入可）")
+    elif 0 < turnover_oku < 1.0:
+        extra_reasons.append(f"⚠️ 売買代金 {turnover_oku:.1f}億円/日（小口限定・スリッページ注意）")
+
     return {
         "ticker": data["ticker"],
         "name": data["name"],
@@ -513,14 +604,17 @@ def evaluate_stock_for_earnings_trade(ticker: str, days_until_earnings: int) -> 
         "strategy_name": best_eval["strategy_name"],
         "strategy_badge": best_eval["badge"],
         "trade_action": best_eval["action_plan"],
-        "reasons": best_eval["reasons"],
+        "reasons": extra_reasons + best_eval["reasons"],
+        "price_stale": price_stale,
+        "market_regime": market_regime.get("label", ""),
+        "avg_turnover_25d": avg_turnover,
         "strategy_scores": {
             "A": eval_a["score"],
             "B": eval_b["score"],
             "C": eval_c["score"]
         },
         "score_breakdown": best_eval["breakdown"],
-        "wave_targets": data["wave_targets"],
+        "wave_targets": data.get("wave_targets", {}),
         "ma25": ma25,
         "ma25_bias_pct": bias25,
         "hist_win_rate": win_rate,
@@ -563,7 +657,14 @@ def auto_screen_upcoming_opportunities(
         return []
 
     print(f"[screener] Phase 1 完了: {len(earnings_hits)}銘柄が決算当日から14日後")
-    print(f"[screener] Phase 2: {len(earnings_hits)}銘柄の3大戦略詳細分析開始...")
+    
+    # 東証全体の地合い（マーケットレジーム）を取得
+    market_regime = get_market_regime(force_refresh=force_refresh)
+    print(f"[screener] 市場環境（地合い）: {market_regime.get('label', '中立')}")
+    if market_regime.get("warning"):
+        print(f"[screener] [警告] {market_regime['warning']}")
+
+    print(f"[screener] Phase 2: {len(earnings_hits)}銘柄の3大戦略詳細分析開始（流動性・地合い連動）...")
     opportunities = []
     all_evaluated = []
 
@@ -572,7 +673,11 @@ def auto_screen_upcoming_opportunities(
             executor.submit(
                 evaluate_stock_for_earnings_trade,
                 hit["code"],
-                hit["days_until"]
+                hit["days_until"],
+                force_refresh,
+                False,
+                market_regime,
+                hit.get("earnings_date")
             ): hit
             for hit in earnings_hits
         }
@@ -602,15 +707,24 @@ def auto_screen_upcoming_opportunities(
         ]
 
     # APIレート制限等で0件の場合は、市場データキャッシュからフォールバック
+    # ※決算日スキャンで「決算が0〜14日後」と確認できた銘柄のみを対象とする
+    #   （決算日不明の銘柄を仮の日数で採点するとタイミング評価が不正確になるため）
     if not opportunities:
         from tools.market_data import _load_market_cache
         c_data = _load_market_cache()
         if c_data:
-            print(f"[screener] 外部API制限検知: キャッシュデータ({len(c_data)}銘柄)からフォールバック抽出します。")
             hit_map = {h["code"]: h["days_until"] for h in earnings_hits}
-            for code, meta in c_data.items():
-                d_until = hit_map.get(code, 7)
-                res = evaluate_stock_for_earnings_trade(code, d_until)
+            hit_date_map = {h["code"]: h.get("earnings_date") for h in earnings_hits}
+            fallback_codes = [code for code in c_data.keys() if code in hit_map]
+            print(f"[screener] 外部API制限検知: キャッシュ内の決算対象{len(fallback_codes)}銘柄からフォールバック抽出します（株価鮮度警告付き）。")
+            for code in fallback_codes:
+                res = evaluate_stock_for_earnings_trade(
+                    code,
+                    hit_map[code],
+                    allow_stale=True,
+                    market_regime=market_regime,
+                    earnings_date_override=hit_date_map.get(code)
+                )
                 if res and res["score"] >= 50.0:
                     if not strategy_filter or res["strategy"] == strategy_filter.upper():
                         opportunities.append(res)

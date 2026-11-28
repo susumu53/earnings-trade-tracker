@@ -27,7 +27,7 @@ def test_parse_previous_note_report():
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
         "reports", "note", "note_決算注目銘柄_20261010.md"
     )
-    stocks = parse_previous_note_report(report_path)
+    stocks, _meta = parse_previous_note_report(report_path)
     assert len(stocks) >= 3, f"3銘柄以上抽出されるべき: {len(stocks)}"
     tickers = [s["ticker"] for s in stocks]
     assert "6432" in tickers

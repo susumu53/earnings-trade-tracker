@@ -38,8 +38,10 @@ def _save_market_cache(ticker: str, data: Dict[str, Any]):
     _MEM_CACHE[ticker] = data
     try:
         os.makedirs(DATA_DIR, exist_ok=True)
-        with open(CACHE_FILE, "w", encoding="utf-8") as f:
+        tmp_file = CACHE_FILE + ".tmp"
+        with open(tmp_file, "w", encoding="utf-8") as f:
             json.dump(_MEM_CACHE, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_file, CACHE_FILE)
     except Exception:
         pass
 
@@ -50,6 +52,11 @@ except ImportError:
         from universe import get_stock_info
     except ImportError:
         get_stock_info = None
+
+try:
+    from tools.calendar_util import is_price_date_fresh
+except ImportError:
+    from calendar_util import is_price_date_fresh
 
 
 def normalize_ticker(ticker: str) -> str:
@@ -62,22 +69,55 @@ def normalize_ticker(ticker: str) -> str:
         return f"{ticker_clean}.T"
     return ticker_clean
 
+def calculate_atr(df: pd.DataFrame, period: int = 14, fallback_price: float = 1000.0) -> float:
+    """日足DataFrame（High, Low, Close）からATR（Average True Range）を計算"""
+    if df is None or df.empty or len(df) < 2:
+        return max(1.0, round(float(fallback_price * 0.03), 1))
+    try:
+        high = df["High"]
+        low = df["Low"]
+        close = df["Close"]
+        tr1 = high - low
+        tr2 = (high - close.shift(1)).abs()
+        tr3 = (low - close.shift(1)).abs()
+        tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+        if len(tr) >= period:
+            atr = float(tr.tail(period).mean())
+        else:
+            atr = float(tr.mean())
+        return max(1.0, round(atr, 1))
+    except Exception:
+        return max(1.0, round(float(fallback_price * 0.03), 1))
+
 
 def classify_revision(
     earnings_growth: Optional[float],
     revenue_growth: Optional[float],
     consensus_status: str = "中立",
+    progress_deviation: Optional[float] = None,
+    surprise_pct: Optional[float] = None,
 ) -> Tuple[str, int]:
     """
     業績モメンタム・上方修正期待度を★1〜★5で判定する。
-
-    表示ラベルと判定根拠を一致させるため、★4以上は「純利益成長率」が
-    実際に基準を満たす場合のみ付与する。増収のみ（利益は伸び悩み）の場合は
-    ★3を上限とし、ラベルにその旨を明記する。
+    四半期進捗率乖離 (progress_deviation) やコンセンサス乖離 (surprise_pct) が
+    利用可能な場合はそれを優先し、ない場合は前年比純利益成長率 (earnings_growth) で判定する。
 
     Returns:
         (ラベル文字列, 星の数)
     """
+    # 1. 進捗率乖離またはコンセンサスサプライズがある場合（P1-2: progress_calculator連動）
+    if progress_deviation is not None:
+        if progress_deviation >= 10.0 or (surprise_pct is not None and surprise_pct >= 25.0):
+            return f"★★★★★ 非常に有望 (進捗率乖離{progress_deviation:+.1f}pt・大幅上振れ期待)", 5
+        if progress_deviation >= 5.0 or (surprise_pct is not None and surprise_pct >= 12.0):
+            return f"★★★★ 有望 (進捗率乖離{progress_deviation:+.1f}pt・好調ペース)", 4
+        if progress_deviation >= 0.0:
+            return f"★★★ 標準 (進捗率乖離{progress_deviation:+.1f}pt・巡航ペース)", 3
+        if progress_deviation >= -5.0:
+            return f"★★ 注意 (進捗率乖離{progress_deviation:+.1f}pt・やや遅れ気味)", 2
+        return f"★ 警戒 (進捗率乖離{progress_deviation:+.1f}pt・下方修正リスク)", 1
+
+    # 2. 進捗率データがない場合は従来の前年比純利益成長率で判定
     if earnings_growth is not None:
         strong_revenue = revenue_growth is not None and revenue_growth >= 10.0
         if earnings_growth >= 30.0:
@@ -92,12 +132,121 @@ def classify_revision(
             return "★★ 注意 (増益モメンタム鈍化)", 2
         return "★ 警戒 (減益・下方修正リスク)", 1
 
-    # 業績データなしの場合はアナリスト目標株価コンセンサスから推計
-    if consensus_status == "上振れ期待":
+    # 3. 業績データなしの場合はアナリスト目標株価コンセンサスから推計
+    if consensus_status == "上振れ期待" or (surprise_pct is not None and surprise_pct >= 10.0):
         return "★★★★ 有望 (目標株価上振れ期待)", 4
-    if consensus_status == "下振れ懸念":
+    if consensus_status == "下振れ懸念" or (surprise_pct is not None and surprise_pct < -5.0):
         return "★ 警戒 (目標株価下振れ懸念)", 1
     return "★★★ 標準 (データ巡航)", 3
+
+
+_MARKET_REGIME_CACHE: Dict[str, Any] = {}
+
+
+def get_market_regime(force_refresh: bool = False) -> Dict[str, Any]:
+    """
+    東証市場全体の地合い（マーケットレジーム）を TOPIX ETF (1306.T) から自動判定する。
+
+    判定基準:
+    - 25MA以上 かつ 25MA傾き上向き → 強気相場（BULL: +5pt、全戦略積極）
+    - 25MA付近（±1.5%以内） → 中立・揉み合い（NEUTRAL: 0pt）
+    - 25MA未満（下落トレンド） → 調整警戒（BEAR: 戦略Bに-10pt、戦略Aに-5pt）
+    - 直近前日比 -2.0% 以下 → 急落ショック（PANIC: 戦略B原則見送り、全体-15pt）
+    """
+    global _MARKET_REGIME_CACHE
+    if not force_refresh and _MARKET_REGIME_CACHE:
+        return _MARKET_REGIME_CACHE
+
+    default_regime = {
+        "status": "neutral",
+        "label": "中立（市場データ平常）",
+        "score_modifier_a": 0.0,
+        "score_modifier_b": 0.0,
+        "score_modifier_c": 0.0,
+        "strategy_b_allowed": True,
+        "topix_price": 0.0,
+        "topix_bias25": 0.0,
+        "topix_daily_chg_pct": 0.0,
+        "warning": ""
+    }
+
+    try:
+        t = yf.Ticker("1306.T")
+        hist = t.history(period="3mo")
+        if hist.empty or len(hist) < 25:
+            # 日経平均でフォールバック
+            t = yf.Ticker("^N225")
+            hist = t.history(period="3mo")
+
+        if hist.empty or len(hist) < 25:
+            return default_regime
+
+        close = hist["Close"]
+        cur = float(close.iloc[-1])
+        prev = float(close.iloc[-2])
+        ma25 = float(close.rolling(window=25).mean().iloc[-1])
+
+        daily_chg_pct = round(((cur - prev) / prev) * 100, 2)
+        bias25 = round(((cur - ma25) / ma25) * 100, 2)
+
+        # 判定
+        if daily_chg_pct <= -2.0:
+            regime = {
+                "status": "panic",
+                "label": f"[急落警戒] 市場急落ショック警戒 (前日比 {daily_chg_pct:+.1f}%)",
+                "score_modifier_a": -8.0,
+                "score_modifier_b": -20.0,
+                "score_modifier_c": -5.0,
+                "strategy_b_allowed": False,
+                "topix_price": round(cur, 1),
+                "topix_bias25": bias25,
+                "topix_daily_chg_pct": daily_chg_pct,
+                "warning": "[注意] 地合い急落日のため決算またぎ（戦略B）は原則見送りを推奨"
+            }
+        elif bias25 < -2.0:
+            regime = {
+                "status": "bear",
+                "label": f"[調整警戒] 調整警戒局面 (25MA乖離 {bias25:+.1f}%)",
+                "score_modifier_a": -4.0,
+                "score_modifier_b": -10.0,
+                "score_modifier_c": -2.0,
+                "strategy_b_allowed": True,
+                "topix_price": round(cur, 1),
+                "topix_bias25": bias25,
+                "topix_daily_chg_pct": daily_chg_pct,
+                "warning": "[注意] 市場全体が調整局面のため、決算またぎの連れ安リスクに注意"
+            }
+        elif bias25 >= 1.0:
+            regime = {
+                "status": "bull",
+                "label": f"[強気相場] 上昇トレンド追い風 (25MA乖離 {bias25:+.1f}%)",
+                "score_modifier_a": +4.0,
+                "score_modifier_b": +5.0,
+                "score_modifier_c": +4.0,
+                "strategy_b_allowed": True,
+                "topix_price": round(cur, 1),
+                "topix_bias25": bias25,
+                "topix_daily_chg_pct": daily_chg_pct,
+                "warning": ""
+            }
+        else:
+            regime = {
+                "status": "neutral",
+                "label": f"[中立揉合] 揉み合い・中立相場 (25MA乖離 {bias25:+.1f}%)",
+                "score_modifier_a": 0.0,
+                "score_modifier_b": 0.0,
+                "score_modifier_c": 0.0,
+                "strategy_b_allowed": True,
+                "topix_price": round(cur, 1),
+                "topix_bias25": bias25,
+                "topix_daily_chg_pct": daily_chg_pct,
+                "warning": ""
+            }
+
+        _MARKET_REGIME_CACHE = regime
+        return regime
+    except Exception:
+        return default_regime
 
 
 def fetch_stock_live_data(ticker_input: str, force_refresh: bool = False) -> Dict[str, Any]:
@@ -110,10 +259,20 @@ def fetch_stock_live_data(ticker_input: str, force_refresh: bool = False) -> Dic
     cache = _load_market_cache()
 
     if not force_refresh and ticker_code in cache:
-        # キャッシュが有効な場合はそのまま使用
+        # キャッシュは「株価基準日が最新の確定済み東証営業日」の場合のみ再利用する
         cached_entry = cache[ticker_code]
-        if cached_entry.get("current_price") and cached_entry.get("target_price"):
+        if (cached_entry.get("current_price") and cached_entry.get("target_price")
+                and is_price_date_fresh(cached_entry.get("price_date"))):
+            cached_entry["price_stale"] = False
             return cached_entry
+
+    def _stale_fallback() -> Optional[Dict[str, Any]]:
+        """API失敗時のキャッシュ返却（鮮度不足なら price_stale=True を付与）"""
+        if ticker_code in cache:
+            entry = dict(cache[ticker_code])
+            entry["price_stale"] = not is_price_date_fresh(entry.get("price_date"))
+            return entry
+        return None
 
     try:
         t = yf.Ticker(symbol)
@@ -140,24 +299,27 @@ def fetch_stock_live_data(ticker_input: str, force_refresh: bool = False) -> Dic
         # 2. 直近株価と日足データ (過去6ヶ月)
         hist = t.history(period="6mo")
         if hist.empty:
-            if ticker_code in cache:
-                return cache[ticker_code]
+            fb = _stale_fallback()
+            if fb:
+                return fb
             raise ValueError(f"銘柄コード {symbol} の株価データを取得できませんでした。コードを確認してください。")
         hist = hist.dropna(subset=["Close"])
         if hist.empty:
-            if ticker_code in cache:
-                return cache[ticker_code]
+            fb = _stale_fallback()
+            if fb:
+                return fb
             raise ValueError(f"銘柄コード {symbol} の有効な株価データが取得できませんでした。")
 
         # 現在株価とデータ基準日
         current_price = round(float(hist["Close"].iloc[-1]), 1)
         price_date = hist.index[-1].strftime("%Y-%m-%d")
     except Exception as e:
-        if ticker_code in cache:
-            return cache[ticker_code]
+        fb = _stale_fallback()
+        if fb:
+            return fb
         raise e
 
-    # 3. テクニカル指標計算 (25MA, 75MA, ボリンジャーバンド, 直近高値・安値)
+    # 3. テクニカル指標計算 (25MA, 75MA, ボリンジャーバンド, 直近高値・安値, ATR)
     close_series = hist["Close"]
     high_series = hist["High"]
     low_series = hist["Low"]
@@ -175,6 +337,10 @@ def fetch_stock_live_data(ticker_input: str, force_refresh: bool = False) -> Dic
     # 過去20日間の最高値・最安値
     high_20d = round(float(high_series.tail(20).max()), 1)
     low_20d = round(float(low_series.tail(20).min()), 1)
+
+    # ATR (14日: Average True Range) の精密算出
+    atr14 = calculate_atr(hist, period=14, fallback_price=current_price)
+    atr_pct = round((atr14 / current_price) * 100, 2)
 
     # 4. チャート波動（安値A、高値B、押し目C）のスイング自動検出
     # 直近30日の極値から自動推計
@@ -199,32 +365,45 @@ def fetch_stock_live_data(ticker_input: str, force_refresh: bool = False) -> Dic
         wave_v = round(current_price * 1.20, 1)
         wave_e = round(current_price * 1.25, 1)
 
-    # 5. テクニカル形状パターンの自動判定
+    # 5. テクニカル形状パターンの自動判定（実態に即した判定基準）
     technical_pattern = "直近高値ブレイク型"
     if current_price >= high_20d * 0.98:
         technical_pattern = "直近高値ブレイク型"
-    elif abs(current_price - ma25) / ma25 <= 0.025 and current_price >= ma25:
-        technical_pattern = "25日線押し目反発型"
     elif (bb_upper - bb_lower) / ma25 < 0.08:
         technical_pattern = "ボリンジャースクイーズ型"
-    elif current_price > ma25 and ma25 > ma75:
+    elif abs(current_price - ma25) / ma25 <= 0.03 and current_price >= ma25 * 0.98:
+        technical_pattern = "25日線押し目反発型"
+    elif current_price >= ma25 >= ma75:
+        # パーフェクトオーダー・強気トレンド継続型
         technical_pattern = "カップウィズハンドル型"
     else:
         technical_pattern = "ダブルボトム反転型"
 
-    # 目標株価と損切りラインの自動推奨
-    # パターンに応じてN/V/Eから選定
+    # 目標株価と損切りラインの自動推奨（P2-4: ATRによる現実的キャップ）
+    # パターンに応じて選定
     if technical_pattern == "直近高値ブレイク型":
-        recommended_target = wave_v
+        raw_target = wave_v
     elif technical_pattern == "カップウィズハンドル型":
-        recommended_target = wave_e
+        raw_target = wave_e
     else:
-        recommended_target = wave_n
+        raw_target = wave_n
 
-    # 損切りライン: 25日線下-2%、または直近押し目Cの直下
-    recommended_stop = round(min(pull_c * 0.97, ma25 * 0.97), 1)
+    # 決算トレード期間（1〜2週間）として非現実的な急騰目標（+30%超など）をATR基準でキャップ
+    max_realistic_target = round(min(current_price * 1.28, current_price + (atr14 * 4.5)), 1)
+    recommended_target = round(min(raw_target, max_realistic_target), 1)
+    if recommended_target <= current_price:
+        recommended_target = round(current_price * 1.08, 1)
+
+    # 損切りライン: 25日線下または直近押し目Cだが、ATR×1.2以上のゆとりを確保しヒゲ狩り防止
+    candidate_stop = round(min(pull_c * 0.97, ma25 * 0.97), 1)
+    min_stop_distance = round(current_price - (atr14 * 1.2), 1)
+    recommended_stop = round(min(candidate_stop, min_stop_distance), 1)
+
+    # 損切りが深すぎる場合（-10%超）はリスクリワード管理のため -8.5% を下限とする
+    max_stop_level = round(current_price * 0.915, 1)
+    recommended_stop = max(recommended_stop, max_stop_level)
     if recommended_stop >= current_price:
-        recommended_stop = round(current_price * 0.94, 1)
+        recommended_stop = round(current_price * 0.95, 1)
 
     # 6. 次回決算予定日の取得
     earnings_date_str = ""
@@ -241,9 +420,6 @@ def fetch_stock_live_data(ticker_input: str, force_refresh: bool = False) -> Dic
     except Exception:
         pass
 
-    # 決算日が取得できない場合はフォールバックせず空文字のまま返す
-    # （決算トレード特化ツールでは、決算日不明の銘柄は対象外とする）
-
     # 7. 業績・コンセンサス情報
     trailing_pe = round(float(info.get("trailingPE", 0.0)), 1) if info.get("trailingPE") else 0.0
     forward_pe = round(float(info.get("forwardPE", 0.0)), 1) if info.get("forwardPE") else 0.0
@@ -252,13 +428,24 @@ def fetch_stock_live_data(ticker_input: str, force_refresh: bool = False) -> Dic
     # 8. 時価総額（円）
     market_cap = int(info.get("marketCap", 0)) if info.get("marketCap") else 0
 
-    # 9. 出来高比率（直近5日平均 / 25日平均）
+    # 9. 出来高比率（P2-2: 直近5日平均 / その手前の20日平均の非重複比較）
     if len(volume_series) >= 25:
         vol_5d_avg = float(volume_series.tail(5).mean())
-        vol_25d_avg = float(volume_series.tail(25).mean())
-        volume_ratio = round(vol_5d_avg / vol_25d_avg, 2) if vol_25d_avg > 0 else 1.0
+        vol_prior_20d = float(volume_series.iloc[-25:-5].mean())
+        volume_ratio = round(vol_5d_avg / vol_prior_20d, 2) if vol_prior_20d > 0 else 1.0
+    elif len(volume_series) >= 10:
+        vol_5d_avg = float(volume_series.tail(5).mean())
+        vol_prior = float(volume_series.iloc[:-5].mean())
+        volume_ratio = round(vol_5d_avg / vol_prior, 2) if vol_prior > 0 else 1.0
     else:
         volume_ratio = 1.0
+
+    # 9-2. 流動性：25日平均売買代金（円）= 終値 × 出来高 の25日平均
+    turnover_window = min(25, len(close_series))
+    try:
+        avg_turnover_25d = int(float((close_series.tail(turnover_window) * volume_series.tail(turnover_window)).mean()))
+    except Exception:
+        avg_turnover_25d = 0
 
     consensus_status = "中立"
     if target_mean_price > current_price * 1.1:
@@ -266,13 +453,37 @@ def fetch_stock_live_data(ticker_input: str, force_refresh: bool = False) -> Dic
     elif target_mean_price > 0 and target_mean_price < current_price:
         consensus_status = "下振れ懸念"
 
-    # 10. 業績成長率 & 上方修正確率（progress_calculator連動）
+    # 10. 業績成長率 & 進捗率・コンセンサス乖離（P1-2: progress_calculator連動）
     earnings_growth = round(float(info.get("earningsGrowth", 0.0)) * 100, 1) if info.get("earningsGrowth") is not None else None
     revenue_growth = round(float(info.get("revenueGrowth", 0.0)) * 100, 1) if info.get("revenueGrowth") is not None else None
     operating_margins = round(float(info.get("operatingMargins", 0.0)) * 100, 1) if info.get("operatingMargins") is not None else None
 
+    # コンセンサス目標株価との乖離率（%）
+    surprise_pct = None
+    if target_mean_price > 0 and current_price > 0:
+        surprise_pct = round(((target_mean_price - current_price) / current_price) * 100, 1)
+
+    # 四半期進捗率および進捗乖離の抽出
+    progress_info = {}
+    progress_deviation = None
+    try:
+        try:
+            from tools.progress_calculator import extract_financial_progress
+        except ImportError:
+            from progress_calculator import extract_financial_progress
+        progress_info = extract_financial_progress(ticker_obj=t, info=info)
+        progress_deviation = progress_info.get("progress_deviation")
+    except Exception:
+        pass
+
     # 業績モメンタム・上方修正期待度の推計判定（★〜★★★★★）
-    revision_prob, revision_stars = classify_revision(earnings_growth, revenue_growth, consensus_status)
+    revision_prob, revision_stars = classify_revision(
+        earnings_growth=earnings_growth,
+        revenue_growth=revenue_growth,
+        consensus_status=consensus_status,
+        progress_deviation=progress_deviation,
+        surprise_pct=surprise_pct
+    )
 
     # 想定リターン & リスクリワード
     reward = recommended_target - current_price
@@ -311,9 +522,16 @@ def fetch_stock_live_data(ticker_input: str, force_refresh: bool = False) -> Dic
         "consensus_status": consensus_status,
         "market_cap": market_cap,
         "volume_ratio": volume_ratio,
+        "avg_turnover_25d": avg_turnover_25d,
+        "atr14": atr14,
+        "atr_pct": atr_pct,
+        "price_stale": not is_price_date_fresh(price_date),
         "earnings_growth": earnings_growth,
         "revenue_growth": revenue_growth,
         "operating_margins": operating_margins,
+        "progress_deviation": progress_deviation,
+        "surprise_pct": surprise_pct,
+        "progress_info": progress_info,
         "revision_probability": revision_prob,
         "revision_stars": revision_stars
     }

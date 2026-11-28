@@ -10,11 +10,12 @@ note投稿用Markdown記事を出力します。
 """
 
 import os
+import re
 import sys
 import math
 import subprocess
 from datetime import datetime, date, timedelta
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 
 if sys.platform == "win32":
     try:
@@ -171,8 +172,470 @@ def summarize_portfolio(opps: List[Dict[str, Any]], plans: List[Dict[str, Any]],
         "selected_risk": sel_risk,
     }
 
+def _extract_progress_deviation(o: Dict[str, Any]) -> Optional[float]:
+    """銘柄辞書から四半期進捗率乖離（pt）を抽出"""
+    val = o.get("progress_deviation")
+    if val is not None:
+        try:
+            f = float(val)
+            if not math.isnan(f):
+                return round(f, 1)
+        except (TypeError, ValueError):
+            pass
+
+    sources = [str(o.get("revision_probability", ""))] + [str(r) for r in o.get("reasons", [])]
+    for text in sources:
+        m = re.search(r"進捗率(?:乖離|超過)\s*([+-]?\d+(?:\.\d+)?)pt", text)
+        if m:
+            return round(float(m.group(1)), 1)
+    return None
+
+
+def _get_strategy_id(o: Dict[str, Any]) -> str:
+    sid = str(o.get("strategy", "")).strip().upper()
+    if sid in ("A", "B", "C"):
+        return sid
+    sname = str(o.get("strategy_name", ""))
+    if "またぎ" in sname or "戦略B" in sname:
+        return "B"
+    if "PEAD" in sname or "決算後" in sname or "戦略C" in sname:
+        return "C"
+    return "A"
+
+
+def _describe_week_overview(sorted_opps: List[Dict[str, Any]], week_str: str) -> List[str]:
+    """記事冒頭の相場観・今週の決算トレード戦略コラムを生成"""
+    lines: List[str] = []
+    lines.append("## 📌 今週の相場観と決算トレードの見どころ")
+    lines.append("")
+
+    if not sorted_opps:
+        lines.append(
+            f"今週（{week_str}）は東証全銘柄をスクリーニングした結果、想定リターンやリスクリワード比の"
+            "厳格なプロ基準を満たす候補が見当たりませんでした。チャンスがない局面で無理に資金を晒さないのも、"
+            "決算トレードで勝ち残るための大切な戦略です。次週以降の好機を待ちましょう。"
+        )
+        lines.append("")
+        return lines
+
+    count_a = sum(1 for o in sorted_opps if _get_strategy_id(o) == "A")
+    count_b = sum(1 for o in sorted_opps if _get_strategy_id(o) == "B")
+    count_c = sum(1 for o in sorted_opps if _get_strategy_id(o) == "C")
+    regime_labels = [str(o.get("market_regime", "")).strip() for o in sorted_opps if o.get("market_regime")]
+    regime_label = regime_labels[0] if regime_labels else "中立（平常地合い）"
+
+    first_ed = sorted_opps[0].get("earnings_date", "")
+    last_ed = sorted_opps[-1].get("earnings_date", "")
+
+    regime_note = ""
+    if "急落警戒" in regime_label or "調整警戒" in regime_label:
+        regime_note = (
+            "地合い警戒シグナルの自動発動に伴い、ギャップダウン危険の高い戦略B（決算またぎ）は自動的に抑制され、"
+            "好進捗銘柄を持ち越しなしで狙う防御重視の布陣となっています。"
+        )
+
+    lines.append(
+        f"決算シーズンの山場を越えた来週（**{week_str}**）は、決算日までの残り営業日数や業績の進捗状況に応じて"
+        "戦い方を明確に使い分けるのが攻略の鍵になります。"
+        f"現在の東京市場全体の地合いは **`{regime_label}`** と判定されており、"
+        "全面強気一辺倒ではなく、個別企業のファンダメンタルズとチャート形状の優位性をシビアに選別すべき局面です。"
+        f"{regime_note}"
+    )
+    lines.append("")
+
+    mix_parts = []
+    if count_b > 0:
+        mix_parts.append(f"週前半の決算発表をまたいで上方修正サプライズを狙う**戦略B（決算またぎ）が {count_b} 銘柄**")
+    if count_c > 0:
+        mix_parts.append(f"決算内容と市場の初動を確認してから押し目を拾う**戦略C（決算後PEAD）が {count_c} 銘柄**")
+    if count_a > 0:
+        mix_parts.append(f"発表約2週間前から前日まで持ち越さずに値幅を取る**戦略A（決算前モメンタム）が {count_a} 銘柄**")
+
+    mix_text = "、".join(mix_parts)
+    date_span = f"{first_ed}〜{last_ed}" if first_ed and last_ed and first_ed != last_ed else first_ed
+    lines.append(
+        f"今回のスクリーニングでは、対象期間（**{date_span}** 発表予定）の中から厳しい流動性・リスクリワード基準をクリアした "
+        f"**{len(sorted_opps)} 銘柄** が残りました。内訳は{mix_text}という布陣です。"
+    )
+    lines.append("")
+    lines.append(
+        "ご自身の投資スタイルや平日のザラ場確認の可否に合わせて、"
+        "**⚡ 戦略A（決算前に手仕舞う安全重視型）**・**🎯 戦略B（好進捗株でサプライズを狙う攻め型）**・"
+        "**🚀 戦略C（決算後のトレンド初動に乗る順張り型）**のどのシナリオがしっくりくるかを意識しながら、"
+        "以下のラインナップをご覧ください。"
+    )
+    lines.append("")
+    return lines
+
+
+def _describe_portfolio_guide(
+    sorted_opps: List[Dict[str, Any]],
+    pf: Dict[str, Any],
+) -> List[str]:
+    """100万円元本ベース・同時保有枠とリスク管理のコラム解説を生成"""
+    lines: List[str] = []
+    lines.append("## 🧮 100万円元本での資金配分と「同時保有枠」の考え方")
+    lines.append("")
+
+    total_risk_pct = pf["total_risk"] / pf["capital"] * 100
+    selected_risk_pct = pf["selected_risk"] / pf["capital"] * 100
+    over_capital_yen = max(0, pf["total_cost"] - pf["capital"])
+
+    lines.append(
+        "どれだけ魅力的な銘柄が並んでも、決算トレードで退場しないための鉄則は**「1銘柄の最大損失を元本の2%（2万円）以内に抑え、"
+        "同時保有ポジション全体のリスクも合計6%（6万円）以内で管理する」**ことです。"
+    )
+    lines.append("")
+
+    if pf["over_capital"] and pf["over_risk"]:
+        lines.append(
+            f"仮に今回紹介する全 {len(sorted_opps)} 銘柄を推奨株数どおりに同時保有すると、"
+            f"買付代金の合計は **{pf['total_cost']:,} 円**（元本100万円を {over_capital_yen:,} 円超過）、"
+            f"最大損失の合計も **{pf['total_risk']:,} 円（元本比 {total_risk_pct:.1f}%）** に達してしまい、"
+            "想定外の同時逆行が起きた際のダメージが大きくなりすぎます。"
+        )
+    elif pf["over_capital"]:
+        lines.append(
+            f"仮に今回紹介する全 {len(sorted_opps)} 銘柄を同時に保有すると、最大損失の合計は {pf['total_risk']:,} 円（元本比 {total_risk_pct:.1f}%）ながら、"
+            f"買付代金の合計が **{pf['total_cost']:,} 円**（元本100万円を {over_capital_yen:,} 円超過）となり、100万円の資金枠に収まりません。"
+        )
+    elif pf["over_risk"]:
+        lines.append(
+            f"仮に今回紹介する全 {len(sorted_opps)} 銘柄を同時に保有すると、買付代金は {pf['total_cost']:,} 円で元本内に収まるものの、"
+            f"最大損失の合計が **{pf['total_risk']:,} 円（元本比 {total_risk_pct:.1f}%）** となり、合計リスク上限の6%（6万円）を超過してしまいます。"
+        )
+    else:
+        lines.append(
+            f"全 {len(sorted_opps)} 銘柄を同時保有した場合でも買付代金は **{pf['total_cost']:,} 円**、"
+            f"最大損失合計は **{pf['total_risk']:,} 円（元本比 {total_risk_pct:.1f}%）** と安全圏に収まっています。"
+        )
+    lines.append("")
+
+    if pf["selected"]:
+        name_map = {str(o["ticker"]): o["name"] for o in sorted_opps}
+        sel_names = "、".join(f"[{t}] {name_map.get(t, '')}".strip() for t in pf["selected"])
+        lines.append(
+            f"そこで、まずは総合スコア上位かつ元本・リスク上限（合計6%以内）に美しく収まる "
+            f"**{sel_names}** の **{len(pf['selected'])} 銘柄を今週の「メイン同時保有枠」** に据えるのが現実的です。"
+            f"この組み合わせであれば、投資資金は合計 **{pf['selected_cost']:,} 円** に収まり、万が一{len(pf['selected'])}銘柄すべてが損切りにかかっても"
+            f"最大損失は **{pf['selected_risk']:,} 円（元本比 {selected_risk_pct:.1f}%）** で食い止められます。"
+            "残りの銘柄は、メイン枠を手仕舞って資金とリスク枠が空いたタイミングで順次入れ替える「控え候補」として監視してください。"
+        )
+    else:
+        lines.append(
+            "今週は元本およびリスク上限の観点から同時保有の推奨枠に該当する銘柄がありません。キャッシュ温存を優先しましょう。"
+        )
+    lines.append("")
+
+    # 事後検証パーサー (tools/note_review_generator.py) 互換のサマリー行
+    slots_str = "、".join(f"[{t}]" for t in pf["selected"]) if pf["selected"] else "該当なし"
+    lines.append(f"> - **全{len(sorted_opps)}銘柄同時保有時**: 買付代金 {pf['total_cost']:,} 円 / 最大損失合計 {pf['total_risk']:,} 円（元本比 {total_risk_pct:.1f}%）")
+    lines.append(f"> - **同時保有の推奨枠（スコア上位から元本・リスク上限内で選定）**: {len(pf['selected'])} 銘柄 → {slots_str}")
+    lines.append(f">   - 枠内買付代金 **{pf['selected_cost']:,} 円** / 最大損失合計 **{pf['selected_risk']:,} 円（元本比 {selected_risk_pct:.1f}%）**")
+    lines.append("")
+    lines.append(
+        "> 📌 **単元未満株（ミニ株）を使う際の実務ルール**: "
+        "ネット証券の単元未満株はザラ場の指値・逆指値が使えず、「前場寄付き・後場寄付き・大引け」の成行約定になります。"
+        "そのため、単元未満株でエントリーする場合は**「前日終値で損切りラインを割り込んだら、翌営業日の朝の寄付き成行で迷わず決済する」**という"
+        "終値ベースの損切り規律を徹底してください。"
+    )
+    lines.append("")
+    return lines
+
+
+def _build_stock_narrative(
+    idx: int,
+    o: Dict[str, Any],
+    plan: Dict[str, Any],
+    is_selected: bool,
+) -> List[str]:
+    """1銘柄あたり自然な3段落コラム解説＋トレード設計メモを生成"""
+    t = str(o["ticker"])
+    name = o["name"]
+    sector = o.get("sector", "その他")
+    strat_id = _get_strategy_id(o)
+    strat = o.get("strategy_name", "決算トレード")
+    cur_price = o.get("current_price", 0)
+    target = o.get("target_price", 0)
+    stop = o.get("stop_loss", 0)
+    exp_ret = o.get("expected_return_pct", 0)
+    rr = o.get("risk_reward_ratio", 2.0)
+    score = o.get("score", 0)
+    rank = o.get("rank", "B")
+    pattern = o.get("technical_pattern", "ブレイクアウト")
+    edate = o.get("earnings_date", "--")
+    days = o.get("days_until_earnings", 0)
+    b_days = o.get("business_days_until")
+    b_str_inline = f"東証{b_days}営業日後" if b_days is not None else f"{days}日後"
+    b_str_memo = f" / 東証 **{b_days} 営業日後**" if b_days is not None else ""
+    time_left_phrase = f"まだ{b_days}営業日（{days}日間）" if b_days is not None else f"まだ{days}日"
+
+    rev_stars = int(o.get("revision_stars", 3) or 3)
+    prog_dev = _extract_progress_deviation(o)
+    ma25_bias = o.get("ma25_bias_pct")
+    avg_turnover = _safe_num(o.get("avg_turnover_25d"))
+    turnover_oku = avg_turnover / 100_000_000 if avg_turnover > 0 else 0.0
+    market_cap = _safe_num(o.get("market_cap"))
+    cap_oku = market_cap / 100_000_000 if market_cap > 0 else 0.0
+    vol_ratio = _safe_num(o.get("volume_ratio")) or 1.0
+    wt = o.get("wave_targets", {}) or {}
+
+    lines: List[str] = []
+    lines.append(f"### {idx}. 【{strat}】[{t}] {name}（{sector}）")
+    lines.append("")
+
+    # --- 第1段落：注目背景と業績ファンダメンタルズ ---
+    timing_intro = f"{edate}（{b_str_inline}）に決算発表を控える{name}は、今回の分析で総合 **{score}点（{rank}）** を獲得しました。"
+    if strat_id == "B":
+        if rev_stars >= 4 and prog_dev is not None and prog_dev >= 15.0:
+            fund_sentence = (
+                f"最大の魅力は四半期進捗率が標準ペースを **{prog_dev:+.1f}pt** も上回る好調な業績モメンタムにあり、"
+                "決算発表での上方修正やポジティブサプライズが十分に期待できる水準です。"
+            )
+        elif rev_stars >= 4 and prog_dev is not None:
+            fund_sentence = (
+                f"四半期進捗率の乖離が **{prog_dev:+.1f}pt** と会社計画に対して順調に推移しており、"
+                "直前の売り圧力をこなして決算での好数字が見込める点が評価されました。"
+            )
+        elif prog_dev is not None and prog_dev >= 0:
+            fund_sentence = (
+                f"業績の進捗率乖離は **{prog_dev:+.1f}pt** と巡航ペースを維持しており、"
+                "大きな業績悪化リスクを抑えながら短期の需給変化を狙えるポジションにあります。"
+            )
+        elif rev_stars >= 4:
+            fund_sentence = "利益成長やアナリスト予想対比の上振れ期待が高く、好決算への思惑が働きやすい局面です。"
+        else:
+            fund_sentence = "業績自体は巡航圏内にあるため、ファンダメンタルズのサプライズよりも短期的なチャート形状と値幅妙味を重視したピックアップとなっています。"
+    elif strat_id == "C":
+        if rev_stars >= 4 and prog_dev is not None and prog_dev > 0:
+            fund_sentence = (
+                f"四半期進捗率は計画を **{prog_dev:+.1f}pt** 上回る強いペースで推移していますが、"
+                "今回は発表をまたいでリスクを取るのではなく、決算通過後の反応を見てから乗る『戦略C（決算後PEAD）』での待機が適しています。"
+            )
+        elif prog_dev is not None and prog_dev < 0:
+            fund_sentence = (
+                f"足元の四半期進捗率は **{prog_dev:+.1f}pt** とやや遅れ気味に見えるため、発表前に先回りで買うのは分が悪い場面です。"
+                "だからこそ、実際の本決算・四半期数字と通期見通しで悪材料出尽くしや反転が確認できた後に仕掛ける『戦略C』と相性が良くなります。"
+            )
+        else:
+            fund_sentence = "決算そのものをギャンブルでまたぐのではなく、発表後の強い資金流入を確認してから初動のトレンドに乗る戦略C向きの銘柄です。"
+    else:
+        if rev_stars >= 4 and prog_dev is not None and prog_dev >= 5.0:
+            fund_sentence = (
+                f"四半期進捗率の乖離が **{prog_dev:+.1f}pt** と非常に有望な水準にあるうえ、"
+                f"決算まで{time_left_phrase}という時間的余裕が残っているため、発表に向けた期待買い（プレ決算ドリフト）を狙う戦略Aの王道パターンに当てはまります。"
+            )
+        elif rev_stars >= 4:
+            prog_note = f"（四半期進捗乖離 {prog_dev:+.1f}pt・目標株価上振れ期待）" if prog_dev is not None else ""
+            fund_sentence = (
+                f"業績評価全体としては有望圏{prog_note}にあり、"
+                f"決算まで{time_left_phrase}という時間的余裕が残っているため、発表に向けた期待買いを狙う戦略Aに合致しています。"
+            )
+        else:
+            fund_sentence = (
+                f"決算発表まで{time_left_phrase}の期間があり、発表直前の思惑買いに乗りつつ決算前には手仕舞う戦略Aのタイムラインに合致しています。"
+            )
+
+    lines.append(f"{timing_intro}{fund_sentence}")
+    lines.append("")
+
+    # --- 第2段落：チャート形状・需給・ターゲット ---
+    pattern_comment_map = {
+        "ダブルボトム反転型": "直近の下値で二度底を固めて切り返す『ダブルボトム反転型』が出現しており、調整一巡からの反発初動を捉えやすい形です。",
+        "カップウィズハンドル型": "高値圏での持ち合いを経て上値を試す『カップウィズハンドル型』を形成しており、強気トレンドが継続しやすいチャートです。",
+        "直近高値ブレイク型": "過去20日間の高値圏に迫る『直近高値ブレイク型』となっており、上値抵抗を突破すれば一気に買いが加速しやすい強気形状です。",
+        "25日線押し目反発型": "25日移動平均線付近のサポートで下げ止まる『25日線押し目反発型』で、過熱感のない健全な位置からの再上昇が期待できます。",
+        "ボリンジャースクイーズ型": "ボリンジャーバンドの幅が収縮する『スクイーズ型』にあり、エネルギーが溜まった状態から決算を機に上下どちらかに大きく放れやすい局面です。",
+    }
+    chart_text = pattern_comment_map.get(
+        pattern,
+        f"テクニカル面では『{pattern}』のチャート形状が検出されています。",
+    )
+
+    if ma25_bias is not None:
+        if ma25_bias <= -10.0:
+            bias_text = (
+                f"25日移動平均線からの乖離率は **{ma25_bias:+.1f}%** と大きく売り込まれた位置にあり、"
+                "悪材料をある程度織り込んだ状態からのリバウンド余地が大きいのが特徴です。"
+            )
+        elif ma25_bias < 0.0:
+            bias_text = f"25日線乖離率は **{ma25_bias:+.1f}%** と過熱感のない押し目ゾーンに位置しています。"
+        elif ma25_bias <= 6.0:
+            bias_text = f"25日線乖離率は **{ma25_bias:+.1f}%** と無理のない範囲で上昇基調を保っています。"
+        else:
+            bias_text = f"25日線乖離率は **{ma25_bias:+.1f}%** とすでに買いが先行しているため、高値掴みを避けつつ引きつけて対応したい場面です。"
+    else:
+        bias_text = ""
+
+    supply_parts = []
+    if cap_oku > 0:
+        cap_str = f"約{cap_oku / 10000:.1f}兆円" if cap_oku >= 10000 else f"約{int(round(cap_oku)):,}億円"
+        if cap_oku < 100:
+            supply_parts.append(f"時価総額は{cap_str}と値動きの軽い小型株")
+        elif cap_oku <= 800:
+            supply_parts.append(f"時価総額は{cap_str}と中小型の軽い値動きが期待できるサイズ感")
+        elif cap_oku > 3000:
+            supply_parts.append(f"時価総額{cap_str}の主力クラス")
+        else:
+            supply_parts.append(f"時価総額{cap_str}規模")
+    if turnover_oku >= 10.0:
+        supply_parts.append(f"1日あたりの売買代金も{turnover_oku:.1f}億円と流動性が極めて潤沢でスリッページの心配が小さい水準")
+    elif turnover_oku >= 3.0:
+        supply_parts.append(f"1日あたり{turnover_oku:.1f}億円の売買代金を確保しており、個人投資家の売買には十分な板の厚みがある状態")
+    elif turnover_oku > 0:
+        supply_parts.append(f"売買代金は1日{turnover_oku:.1f}億円程度とややコンパクトなため、成行注文の滑りには気を配りたいところ")
+
+    supply_text = ""
+    if len(supply_parts) >= 2:
+        supply_text = f"また、{supply_parts[0]}で、{supply_parts[1]}です。"
+    elif len(supply_parts) == 1:
+        supply_text = f"また、{supply_parts[0]}です。"
+
+    if vol_ratio >= 1.5:
+        supply_text += f"さらに直近の出来高比率が{vol_ratio:.1f}倍へと膨らんでおり、決算に向けた資金流入の兆しも窺えます。"
+
+    wave_text = ""
+    n_t, v_t, e_t = wt.get("N_target"), wt.get("V_target"), wt.get("E_target")
+    if n_t and v_t and e_t:
+        wave_text = f"なお、直近の波動から算出した一目均衡表の理論上値メドは N計算値 {n_t:,}円・V計算値 {v_t:,}円・E計算値 {e_t:,}円となっています。"
+
+    lines.append(f"{chart_text}{bias_text}{supply_text}{wave_text}")
+    lines.append("")
+
+    # --- 第3段落：売買シナリオ・リスク設計・資金管理 ---
+    target_str = format_currency(target)
+    stop_str = format_currency(stop)
+    loss_pct_str = "---"
+    if cur_price and stop and cur_price > 0:
+        try:
+            loss_pct_str = f"-{abs(round((cur_price - stop) / cur_price * 100, 1))}%"
+        except Exception:
+            pass
+
+    if strat_id == "B":
+        action_story = (
+            f"具体的なトレードでは、{edate}の決算発表前までに **目標株価 {target_str}（+{exp_ret}%）** を見据えて仕込み、発表をまたいで上放れを狙います。"
+            f"ただし、思惑と逆行して **損切りライン {stop_str}（{loss_pct_str}）** を明確に割り込んだ場合や、想定外の悪材料が出た場合は躊躇なく撤退してください。"
+            f"想定リターンに対するリスクリワード比は **1 : {rr}** と優れており、期待値の高い勝負ができます。"
+        )
+    elif strat_id == "C":
+        action_story = (
+            f"実践上のポイントは、**決算発表前は無理にポジションを持たず、発表後の市場の反応を見極めてから動く**ことです。"
+            f"好決算を確認して上昇トレンドが明確になった押し目でエントリーし、上値メドの **{target_str}（+{exp_ret}%）** を追いかけます。"
+            f"撤退基準の損切りラインは **{stop_str}（{loss_pct_str}）** に置き、リスクリワード比 **1 : {rr}** の計画を崩さずに立ち回ってください。"
+        )
+    else:
+        action_story = (
+            f"狙い方はシンプルで、決算期待の高まりによる発表前の上昇波を取りに行き、**目標株価 {target_str}（+{exp_ret}%）** への到達、"
+            f"または遅くとも決算発表前日の大引けまでに必ず手仕舞います（決算持ち越しは厳禁です）。"
+            f"途中で **損切りライン {stop_str}（{loss_pct_str}）** を下回った場合はルール通り撤退し、リスクリワード比 **1 : {rr}** を維持します。"
+        )
+
+    if plan["odd_lot"]:
+        sizing_story = (
+            f"100万円元本・2%損失ルールで逆算すると、100株単位では最大リスクが約{plan['unit_risk']:,}円となり2万円上限を超えるため、"
+            f"**{plan['shares']:,} 株の単元未満株（ミニ株）**（買付代金 約{plan['cost']:,}円 / 最大許容リスク {plan['risk']:,}円）での調整を推奨します。"
+        )
+    else:
+        sizing_story = (
+            f"100万円元本の2%損失ルールに当てはめると、**{plan['shares']:,} 株**（買付代金 約{plan['cost']:,}円 / 資金比率 {round(plan['cost'] / 10000, 1)}% / "
+            f"最大許容リスク {plan['risk']:,}円）が適正サイズとなり、通常の単元株取引でそのまま発注できます。"
+        )
+
+    if is_selected:
+        slot_story = "スコア上位かつ資金・リスク枠内に収まるため、今週の**メイン同時保有枠（優先エントリー対象）**として組み込めます。"
+        slot_memo = "✅ メイン枠（同時保有推奨・資金枠内）"
+    else:
+        slot_story = "なお、今週のメイン同時保有枠はすでに資金・リスク上限に近いため、現時点では枠外の手仕舞い待ちで狙う**控え候補**として監視リストに入れておきましょう。"
+        slot_memo = "⏸ 控え候補（資金枠外・入替待機）"
+
+    lines.append(f"{action_story}{sizing_story}{slot_story}")
+    lines.append("")
+
+    # --- 事後検証スクリプト (tools/note_review_generator.py) 互換の4行トレード設計メモ ---
+    odd_lot_suffix = "（単元未満株・ミニ株推奨）" if plan["odd_lot"] else ""
+    lines.append(f"> **📌 [{t}] {name} トレード設計メモ**")
+    lines.append(f"> - **決算発表予定日**: **{edate}**（あと **{days} 日**{b_str_memo}） / **総合スコア**: **{score} 点**（{rank}）")
+    lines.append(
+        f"> - **現在株価**: {format_currency(cur_price)} ➔ **目標利確株価**: **{target_str}**（想定 **+{exp_ret}%**） / "
+        f"**損切りライン**: **{stop_str}**（{loss_pct_str}・RR比 **1:{rr}**）"
+    )
+    lines.append(
+        f"> - **推奨買付株数**: **{plan['shares']:,} 株**{odd_lot_suffix}（約 {plan['cost']:,} 円 / 最大許容リスク **{plan['risk']:,} 円**）"
+    )
+    lines.append(f"> - **ポートフォリオ位置付け**: {slot_memo}")
+    lines.append("")
+    lines.append("---")
+    lines.append("")
+    return lines
+
+
+_WEEKDAY_JA = ("月", "火", "水", "木", "金", "土", "日")
+
+
+def _format_earnings_date_with_weekday(o: Dict[str, Any]) -> str:
+    """決算日文字列に曜日（月〜日）と残営業日数を添えて整形"""
+    edate = str(o.get("earnings_date", "--") or "--")
+    w_str = ""
+    try:
+        dt = datetime.strptime(edate[:10], "%Y-%m-%d").date()
+        w_str = _WEEKDAY_JA[dt.weekday()]
+    except Exception:
+        pass
+
+    b_days = o.get("business_days_until")
+    days = o.get("days_until_earnings", "?")
+    timing = f"東証{b_days}営業日後" if b_days is not None else f"{days}日後"
+    if w_str:
+        return f"{edate}（{w_str}・{timing}）"
+    return f"{edate}（{timing}）"
+
+
+def _build_summary_list(
+    ordered_opps: List[Dict[str, Any]],
+    selected_set: set,
+) -> List[str]:
+    """8列パイプ表の代わりに、メイン枠・控え枠別の見やすい2行リストを生成"""
+    lines: List[str] = []
+    lines.append(
+        f"まずは今週エントリー候補となる全 {len(ordered_opps)} 銘柄の全体像です。"
+        "元本100万円・リスク上限内で優先したい**「メイン推奨枠」**と、"
+        "資金が空いた際に入れ替える**「監視・控え候補」**に分けて整理しています。"
+    )
+    lines.append("")
+
+    main_opps = [o for o in ordered_opps if str(o["ticker"]) in selected_set]
+    sub_opps = [o for o in ordered_opps if str(o["ticker"]) not in selected_set]
+
+    def _append_group(title: str, group: List[Dict[str, Any]], start_idx: int) -> int:
+        if not group:
+            return start_idx
+        lines.append(f"### {title}")
+        lines.append("")
+        idx = start_idx
+        for o in group:
+            t = o["ticker"]
+            name = o["name"]
+            score = o.get("score", 0)
+            strat = o.get("strategy_name", "戦略")
+            ed_disp = _format_earnings_date_with_weekday(o)
+            cur_str = format_currency(o.get("current_price"))
+            tgt_str = format_currency(o.get("target_price"))
+            ret_str = f"+{o.get('expected_return_pct', 0)}%"
+            rr_str = f"1:{o.get('risk_reward_ratio', 2.0)}"
+            lines.append(f"{idx}. **[{t}] {name}**（総合 **{score}点** ｜ {strat}）  ")
+            lines.append(f"   📅 決算日: {ed_disp} ｜ 💰 現在 {cur_str} ➔ 目標 {tgt_str}（**{ret_str}** / RR比 {rr_str}）")
+            lines.append("")
+            idx += 1
+        return idx
+
+    next_idx = _append_group("🏆 今週のメイン推奨枠（スコア上位・同時保有対象）", main_opps, 1)
+    _append_group("📋 監視・控え候補（メイン枠の手仕舞い後・押し目待ち）", sub_opps, next_idx)
+    return lines
+
+
 def generate_note_markdown(opportunities: List[Dict[str, Any]], week_info: Dict[str, Any]) -> str:
-    """note記事用の洗練されたMarkdownテキストを生成"""
+    """note記事用の読みやすいコラム調Markdownテキストを生成（事後検証パーサー互換）"""
     today_str = week_info["today"].strftime("%Y/%m/%d")
     week_str = week_info["title_week"]
 
@@ -186,7 +649,6 @@ def generate_note_markdown(opportunities: List[Dict[str, Any]], week_info: Dict[
                     o["name"] = meta["name"]
                 if meta.get("sector"):
                     o["sector"] = meta["sector"]
-        # sectorが英語の場合は日本語に翻訳
         cur_sec = o.get("sector", "")
         if cur_sec in SECTOR_JA_MAP:
             o["sector"] = SECTOR_JA_MAP[cur_sec]
@@ -197,30 +659,22 @@ def generate_note_markdown(opportunities: List[Dict[str, Any]], week_info: Dict[
         key=lambda x: (x.get("days_until_earnings", 99), -x.get("score", 0))
     )
 
-    lines = []
+    lines: List[str] = []
     # 記事タイトル
     lines.append(f"【週刊・決算トレード分析】来週（{week_str}）決算発表！注目の決算プレトレード候補銘柄＆テクニカル戦略まとめ")
     lines.append("")
-    # データ基準日を特定
     data_dates = [o.get("price_date") for o in sorted_opps if o.get("price_date")]
     price_date_label = f"（最新株価データ基準: {data_dates[0]} 終値）" if data_dates else "（東証全銘柄データ解析）"
-    lines.append(f"執筆日: {today_str} {price_date_label}")
+    lines.append(f"**執筆日**: **{today_str}** {price_date_label}")
     lines.append("")
     lines.append("---")
     lines.append("")
-    lines.append("## 📌 はじめに：来週の決算トレード注目ポイント")
-    lines.append("")
-    lines.append("決算発表前後の株価は、思惑や好業績サプライズ、テクニカルな節目が重なり、大きな値動き（ボラティリティ）が発生します。")
-    lines.append("本記事では、東証全上場銘柄の中から **「来週（決算約1週間前）に決算を控える銘柄」** を独自スクリーニング。")
-    lines.append("")
-    lines.append("以下の3大プロ戦略に基づき、**業績進捗率・テクニカルチャート形状・リスクリワード（推奨1:1.5以上）・資金管理**の基準をクリアした注目銘柄を厳選分析してお届けします。")
-    lines.append("")
-    lines.append("- ⚡ **戦略A（決算前モメンタム型）**: 決算発表の4〜10日前に仕込み、発表直前に利確して手仕舞う（持ち越しリスクなし）。")
-    lines.append("- 🎯 **戦略B（決算またぎ上方修正型）**: 高進捗・上方修正期待銘柄に絞り、決算サプライズ大陽線を狙う。")
-    lines.append("- 🚀 **戦略C（決算後好決算飛び乗り）**: 発表直後のギャップアップ初動に乗る。")
-    lines.append("")
+
+    # 導入コラム
+    lines.extend(_describe_week_overview(sorted_opps, week_str))
     lines.append("---")
     lines.append("")
+
     lines.append(f"## 📊 来週の厳選注目銘柄一覧（計 {len(sorted_opps)} 銘柄）")
     lines.append("")
 
@@ -228,154 +682,48 @@ def generate_note_markdown(opportunities: List[Dict[str, Any]], week_info: Dict[
         lines.append("※現在、来週決算で一定のスコア基準を満たす銘柄はありません。無理なエントリーは控え、次週の候補を待ちましょう。")
         lines.append("")
     else:
-        # サマリー表
-        lines.append("| コード | 銘柄名 | 決算日 | 現在株価 | 戦略 | 想定リターン | RR比 | スコア |")
-        lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |")
-        for o in sorted_opps:
-            ret_str = f"+{o.get('expected_return_pct', 0)}%"
-            b_days = o.get("business_days_until")
-            b_str = f" / 東証{b_days}営業日後" if b_days is not None else ""
-            lines.append(
-                f"| **{o['ticker']}** | {o['name']} | {o.get('earnings_date', '--')} ({o.get('days_until_earnings', '?')}日後{b_str}) | "
-                f"{format_currency(o['current_price'])} | {o.get('strategy_name', '戦略')} | "
-                f"{ret_str} | 1:{o.get('risk_reward_ratio', 2.0)} | **{o.get('score', 0)}pt** |"
-            )
-        lines.append("")
-        lines.append("---")
-        lines.append("")
-
-        # ポートフォリオ全体の資金枠チェック
+        # ポートフォリオ全体の資金枠計算を先に行い、一覧と詳細解説の通し番号を一致させる
         plans = [compute_position_plan(o) for o in sorted_opps]
         pf = summarize_portfolio(sorted_opps, plans)
         plan_by_ticker = {str(o["ticker"]): p for o, p in zip(sorted_opps, plans)}
         selected_set = set(pf["selected"])
+        ordered_opps = (
+            [o for o in sorted_opps if str(o["ticker"]) in selected_set]
+            + [o for o in sorted_opps if str(o["ticker"]) not in selected_set]
+        )
 
-        lines.append("## 🧮 ポートフォリオ全体の資金枠チェック（元本100万円）")
-        lines.append("")
-        lines.append("1銘柄ごとの「2%損失ルール」に加え、**同時に保有する全ポジションの合計**も管理します。")
-        lines.append("")
-        lines.append(f"- **全{len(sorted_opps)}銘柄を推奨株数で同時保有した場合**: 買付代金 {pf['total_cost']:,} 円 / 最大損失合計 {pf['total_risk']:,} 円（元本比 {pf['total_risk'] / pf['capital'] * 100:.1f}%）")
-        if pf["over_capital"] or pf["over_risk"]:
-            reasons_over = []
-            if pf["over_capital"]:
-                reasons_over.append(f"買付代金が元本を {pf['total_cost'] - pf['capital']:,} 円超過")
-            if pf["over_risk"]:
-                reasons_over.append(f"合計リスクが上限 {int(pf['max_total_risk']):,} 円（{MAX_TOTAL_RISK_PCT:.0f}%）を超過")
-            lines.append(f"- **⚠️ 全銘柄の同時保有は不可**: {' / '.join(reasons_over)}")
-        lines.append(f"- **同時保有の推奨枠（スコア上位から元本・リスク上限内で選定）**: {len(pf['selected'])} 銘柄 → " +
-                     ("、".join(f"[{t}]" for t in pf["selected"]) if pf["selected"] else "該当なし"))
-        lines.append(f"  - 買付代金 {pf['selected_cost']:,} 円 / 最大損失合計 {pf['selected_risk']:,} 円（元本比 {pf['selected_risk'] / pf['capital'] * 100:.1f}%）")
-        lines.append("- 枠外の銘柄は、枠内銘柄の手仕舞い後に入れ替える「控え候補」として扱ってください（※減益警戒銘柄はリスク回避のため枠外固定）。")
-        lines.append("")
-        lines.append("> 📌 **単元未満株（ミニ株）の実務運用ルール（約定仕様の注意）**:")
-        lines.append("> 主要ネット証券（SBI・楽天・マネックス等）の単元未満株取引では、ザラ場のリアルタイム指値・逆指値注文が利用できず、**「前場寄付き・後場寄付き・大引け」の成行約定**となります。")
-        lines.append("> そのため、ロスカット（損切り）はザラ場の逆指値ではなく**「前日終値で損切りラインを明確に割り込んだ場合、翌営業日の朝の寄付き成行で決済する」**ルールでの規律ある運用を推奨します。")
-        lines.append("")
+        # メイン枠・控え枠別の見やすい2行カードリスト
+        lines.extend(_build_summary_list(ordered_opps, selected_set))
         lines.append("---")
         lines.append("")
-        lines.append("## 🔍 各銘柄の徹底テクニカル＆資金管理分析")
+
+        lines.extend(_describe_portfolio_guide(ordered_opps, pf))
+        lines.append("---")
+        lines.append("")
+        lines.append("## 🔍 注目の各銘柄ストーリー ＆ 売買シナリオ解説")
         lines.append("")
 
-        for idx, o in enumerate(sorted_opps, 1):
-            t = o["ticker"]
-            name = o["name"]
-            sector = o.get("sector", "その他")
-            strat = o.get("strategy_name", "決算トレード")
-            cur_price = o.get("current_price", 0)
-            target = o.get("target_price", 0)
-            stop = o.get("stop_loss", 0)
-            exp_ret = o.get("expected_return_pct", 0)
-            rr = o.get("risk_reward_ratio", 2.0)
-            score = o.get("score", 0)
-            rank = o.get("rank", "B")
-            pattern = o.get("technical_pattern", "ブレイクアウト")
-            edate = o.get("earnings_date", "--")
-            days = o.get("days_until_earnings", 0)
-            b_days = o.get("business_days_until")
-            b_str = f" / 東証 **{b_days} 営業日後**" if b_days is not None else ""
-            trade_action = o.get("trade_action", "")
-            reasons = o.get("reasons", [])
+        for idx, o in enumerate(ordered_opps, 1):
+            t = str(o["ticker"])
+            lines.extend(_build_stock_narrative(idx, o, plan_by_ticker[t], t in selected_set))
 
-            lines.append(f"### {idx}. 【{strat}】[{t}] {name}（{sector}）")
-            lines.append("")
-            lines.append(f"- **総合スコア**: **{score} 点** / 判定ランク: **{rank}**")
-            lines.append(f"- **決算発表予定日**: **{edate}**（あと **{days} 日**{b_str}）")
-            lines.append(f"- **現在株価**: {format_currency(cur_price)}")
-            lines.append(f"- **推奨売買アクション**: **{trade_action}**")
-            lines.append("")
-
-            # 業績進捗・上方修正確率
-            rev_prob = o.get("revision_probability", "中")
-            prog_rate = o.get("progress_rate", 0)
-            lines.append("#### 📈 業績進捗 ＆ 上方修正期待度")
-            if prog_rate > 0:
-                lines.append(f"- **経常利益進捗率**: **{prog_rate}%**")
-            lines.append(f"- **業績モメンタム判定**: **{rev_prob}**")
-            lines.append("")
-
-            # テクニカル分析
-            lines.append("#### 📊 テクニカルチャート診断")
-            lines.append(f"- **検出パターン**: **{pattern}**")
-            ma25_bias = o.get("ma25_bias_pct")
-            if ma25_bias is not None:
-                lines.append(f"- **25日移動平均線乖離率**: {ma25_bias:+.1f}%")
-
-            # 波動目標値
-            wt = o.get("wave_targets", {})
-            if wt:
-                n_t = wt.get("N_target")
-                v_t = wt.get("V_target")
-                e_t = wt.get("E_target")
-                if n_t and v_t and e_t:
-                    lines.append(f"- **一目均衡表・波動目標値**: N計算値: {n_t:,}円 / V計算値: {v_t:,}円 / E計算値: {e_t:,}円")
-
-            lines.append("- **抽出根拠**:")
-            for r in reasons:
-                lines.append(f"  - {r}")
-            lines.append("")
-
-            # 資金管理・ポジションサイジング（100万円元本、2%損失ルール）
-            lines.append("#### 🛡 100万円元本ベース 資金管理設計（2%損失ルール）")
-            lines.append(f"- **目標利確株価**: **{format_currency(target)}**（想定リターン: **+{exp_ret}%**）")
-            loss_pct_str = "---"
-            if cur_price and stop and cur_price > 0:
-                try:
-                    loss_pct_str = f"-{abs(round((cur_price - stop) / cur_price * 100, 1))}%"
-                except Exception:
-                    pass
-            lines.append(f"- **損切りライン**: **{format_currency(stop)}**（許容損失率: {loss_pct_str}）")
-            lines.append(f"- **リスクリワード比**: **1 : {rr}**（※プロ基準 1:1.5以上推奨）")
-
-            c_p = _safe_num(cur_price)
-            plan = plan_by_ticker[str(t)]
-
-            if plan["odd_lot"]:
-                # 100株単元で2万円上限を超えてしまう場合
-                lines.append(f"- **推奨買付株数**: **{plan['shares']:,} 株**（単元未満株・ミニ株推奨 / 約 {plan['cost']:,} 円）")
-                lines.append(f"- **最大許容リスク額**: **{plan['risk']:,} 円**（元本100万円の2.0%以内を厳守）")
-                lines.append(f"- **⚠️ 注意**: 単元株（100株）購入時はリスク約{plan['unit_risk']:,}円となり2万円上限を超過するため、ミニ株利用または見送りを推奨（※ミニ株は成行約定となるため終値判定推奨）")
-            else:
-                lines.append(f"- **推奨買付株数**: **{plan['shares']:,} 株**（約 {plan['cost']:,} 円 / ポートフォリオ比率: {round(plan['cost'] / 10000, 1)}%）")
-                lines.append(f"- **最大許容リスク額**: **{plan['risk']:,} 円**（元本100万円の2.0%以内）")
-            if str(t) in selected_set:
-                lines.append("- **同時保有枠**: ✅ 枠内（スコア上位・資金枠内）")
-            else:
-                lines.append("- **同時保有枠**: ⏸ 控え候補（資金枠外。枠内銘柄の手仕舞い後に検討）")
-
-            lines.append("")
-            lines.append("---")
-            lines.append("")
-
-    # おわりに & 免責事項
-    lines.append("## 💡 トレード実践における重要ルール")
-    lines.append("1. **事前シナリオの徹底**: エントリー前に必ず「目標利確値」と「逆指値（ロスカット）」をセットしてください。")
-    lines.append("2. **持ち越しルールの遵守**: 戦略A（決算前プレ）は決算前日引けまでに必ず手仕舞い、またぎリスクを避けてください。")
-    lines.append("3. **地合いの確認**: 日経平均・TOPIXが大幅安の日は、個別銘柄も連れ安しやすいためロットを落とすか見送りが賢明です。")
+    # おわりに & 免責事項（最後の銘柄セクション判定と混ざらないよう単元未満株・ミニ株という語句はここには記載しない）
+    lines.append("## 💡 今週を勝ち抜くためのトレード3原則")
+    lines.append("")
+    lines.append(
+        "決算シーズン前後の相場は、業績期待の思惑と材料出尽くしの売りが交錯するため、事前の計画どおりに淡々と執行できるかが勝敗を分けます。"
+        "エントリー前には必ず**目標利確値と損切りラインの両方を決めておき**、戦略A（決算前プレ）であれば決算前日引けまでに必ずポジションを閉じる規律を守ってください。"
+        "また、日経平均やTOPIXが大きく崩れる日は好業績株でも一時的に連れ安しやすいため、地合いに違和感があればロットを落とす、あるいは見送る柔軟さも武器になります。"
+    )
     lines.append("")
     lines.append("---")
     lines.append("")
     lines.append("### ⚠️ 免責事項 (Disclaimer)")
-    lines.append("本記事は、株式投資に関する情報提供およびテクニカル・決算分析の学習検証を目的として作成されたものであり、特定の銘柄の売買推奨や投資勧誘を目的としたものではありません。株式投資には元本割れを含む市場価格の変動リスクがあります。実際の投資判断および売買は、必ずご自身の責任とご判断において行っていただきますようお願い申し上げます。")
+    lines.append(
+        "本記事は、株式投資に関する情報提供およびテクニカル・決算分析の学習検証を目的として作成されたものであり、"
+        "特定の銘柄の売買推奨や投資勧誘を目的としたものではありません。株式投資には元本割れを含む市場価格の変動リスクがあります。"
+        "実際の投資判断および売買は、必ずご自身の責任とご判断において行っていただきますようお願い申し上げます。"
+    )
     lines.append("")
 
     return "\n".join(lines)
@@ -392,7 +740,7 @@ def copy_to_clipboard(text: str):
             print(f"[クリップボードコピー失敗] {e}")
 
 
-def run_weekly_note_generation(target_days_min: int = 2, target_days_max: int = 10, open_file: bool = True) -> str:
+def run_weekly_note_generation(target_days_min: int = 2, target_days_max: int = 14, open_file: bool = True) -> str:
     print("=" * 65)
     print("  📝 週刊note記事 自動生成エンジン 起動中...")
     print(f"  決算対象範囲: {target_days_min}日後 〜 {target_days_max}日後（来週発表予定企業）")
@@ -457,7 +805,7 @@ def run_weekly_note_generation(target_days_min: int = 2, target_days_max: int = 
 
 if __name__ == "__main__":
     min_d = 2
-    max_d = 10
+    max_d = 14
     if len(sys.argv) > 1:
         min_d = int(sys.argv[1])
     if len(sys.argv) > 2:

@@ -76,29 +76,78 @@ def init_db():
     );
     """)
 
+    _migrate_schema(cursor)
+
     conn.commit()
     conn.close()
 
 
-def add_prediction(data: Dict[str, Any]) -> int:
-    """新規の決算前ピックアップ・予測を登録"""
-    conn = get_connection()
-    cursor = conn.cursor()
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+# 既存DBとの互換性を保ったまま追加する列定義（テーブル名 -> [(列名, 型定義)]）
+_ADDITIONAL_COLUMNS = {
+    "predictions": [
+        ("strategy", "TEXT DEFAULT ''"),          # 'A' / 'B' / 'C'（未設定は空文字）
+    ],
+    "results": [
+        ("strategy", "TEXT DEFAULT ''"),          # 検証に使用した戦略ウィンドウ
+        ("entry_date", "TEXT DEFAULT ''"),
+        ("entry_price", "REAL"),                  # 実際に約定可能な寄付値
+        ("exit_date", "TEXT DEFAULT ''"),
+        ("exit_price", "REAL"),
+        ("exit_reason", "TEXT DEFAULT ''"),       # TARGET / STOP / STOP_AMBIGUOUS / TIME / NO_ENTRY_* / MANUAL
+    ],
+}
 
-    cursor.execute("""
+
+def _migrate_schema(cursor) -> None:
+    """不足している列のみ ALTER TABLE で追加する（何度実行しても安全）"""
+    for table, columns in _ADDITIONAL_COLUMNS.items():
+        cursor.execute(f"PRAGMA table_info({table})")
+        existing = {row[1] for row in cursor.fetchall()}
+        for col_name, col_def in columns:
+            if col_name not in existing:
+                cursor.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+
+
+_SCHEMA_READY = False
+
+
+def _ensure_schema() -> None:
+    """書き込み前に一度だけテーブル作成＋列マイグレーションを保証する"""
+    global _SCHEMA_READY
+    if not _SCHEMA_READY:
+        init_db()
+        _SCHEMA_READY = True
+
+
+_PREDICTION_INSERT_SQL = """
     INSERT INTO predictions (
         season_id, ticker, name, sector, pick_date, earnings_date,
         current_price, target_price, stop_loss, expected_return_pct,
         risk_reward_ratio, technical_pattern, progress_rate,
-        consensus_status, notes, status, created_at
+        consensus_status, notes, status, created_at, strategy
     ) VALUES (
         :season_id, :ticker, :name, :sector, :pick_date, :earnings_date,
         :current_price, :target_price, :stop_loss, :expected_return_pct,
         :risk_reward_ratio, :technical_pattern, :progress_rate,
-        :consensus_status, :notes, :status, :created_at
+        :consensus_status, :notes, :status, :created_at, :strategy
     )
-    """, {
+"""
+
+
+def _normalize_strategy(value: Any) -> str:
+    """戦略IDを 'A' / 'B' / 'C' / '' に正規化"""
+    s = str(value or "").strip().upper()
+    return s if s in ("A", "B", "C") else ""
+
+
+def add_prediction(data: Dict[str, Any]) -> int:
+    """新規の決算前ピックアップ・予測を登録"""
+    _ensure_schema()
+    conn = get_connection()
+    cursor = conn.cursor()
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    cursor.execute(_PREDICTION_INSERT_SQL, {
         "season_id": data.get("season_id", "2026Q1"),
         "ticker": data["ticker"],
         "name": data.get("name", ""),
@@ -115,7 +164,8 @@ def add_prediction(data: Dict[str, Any]) -> int:
         "consensus_status": data.get("consensus_status", "中立"),
         "notes": data.get("notes", ""),
         "status": data.get("status", "pending"),
-        "created_at": now_str
+        "created_at": now_str,
+        "strategy": _normalize_strategy(data.get("strategy"))
     })
     pred_id = cursor.lastrowid
     conn.commit()
@@ -125,25 +175,14 @@ def add_prediction(data: Dict[str, Any]) -> int:
 
 def add_predictions_batch(items: List[Dict[str, Any]]) -> List[int]:
     """複数の予測銘柄を一括してトランザクションで登録"""
+    _ensure_schema()
     conn = get_connection()
     cursor = conn.cursor()
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     inserted_ids = []
 
     for data in items:
-        cursor.execute("""
-        INSERT INTO predictions (
-            season_id, ticker, name, sector, pick_date, earnings_date,
-            current_price, target_price, stop_loss, expected_return_pct,
-            risk_reward_ratio, technical_pattern, progress_rate,
-            consensus_status, notes, status, created_at
-        ) VALUES (
-            :season_id, :ticker, :name, :sector, :pick_date, :earnings_date,
-            :current_price, :target_price, :stop_loss, :expected_return_pct,
-            :risk_reward_ratio, :technical_pattern, :progress_rate,
-            :consensus_status, :notes, :status, :created_at
-        )
-        """, {
+        cursor.execute(_PREDICTION_INSERT_SQL, {
             "season_id": data.get("season_id", "2026Q3"),
             "ticker": data["ticker"],
             "name": data.get("name", ""),
@@ -160,7 +199,8 @@ def add_predictions_batch(items: List[Dict[str, Any]]) -> List[int]:
             "consensus_status": data.get("consensus_status", "中立"),
             "notes": data.get("notes", ""),
             "status": data.get("status", "pending"),
-            "created_at": now_str
+            "created_at": now_str,
+            "strategy": _normalize_strategy(data.get("strategy"))
         })
         inserted_ids.append(cursor.lastrowid)
 
@@ -171,22 +211,28 @@ def add_predictions_batch(items: List[Dict[str, Any]]) -> List[int]:
 
 
 def add_or_update_result(data: Dict[str, Any]) -> int:
-    """決算後1週間の結果を登録・更新し、予測レコードのステータスをcompletedにする"""
+    """決算後の検証結果を登録・更新し、予測レコードのステータスをcompletedにする"""
+    _ensure_schema()
     conn = get_connection()
     cursor = conn.cursor()
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    def _opt_float(v):
+        return float(v) if v is not None else None
 
     cursor.execute("""
     INSERT INTO results (
         prediction_id, earnings_actual_date, post_open_price,
         week_high_price, week_low_price, week_close_price,
         max_gain_pct, actual_return_pct, target_hit, stop_hit,
-        earnings_result_type, win_loss, review_notes, recorded_at
+        earnings_result_type, win_loss, review_notes, recorded_at,
+        strategy, entry_date, entry_price, exit_date, exit_price, exit_reason
     ) VALUES (
         :prediction_id, :earnings_actual_date, :post_open_price,
         :week_high_price, :week_low_price, :week_close_price,
         :max_gain_pct, :actual_return_pct, :target_hit, :stop_hit,
-        :earnings_result_type, :win_loss, :review_notes, :recorded_at
+        :earnings_result_type, :win_loss, :review_notes, :recorded_at,
+        :strategy, :entry_date, :entry_price, :exit_date, :exit_price, :exit_reason
     )
     ON CONFLICT(prediction_id) DO UPDATE SET
         earnings_actual_date=excluded.earnings_actual_date,
@@ -201,7 +247,13 @@ def add_or_update_result(data: Dict[str, Any]) -> int:
         earnings_result_type=excluded.earnings_result_type,
         win_loss=excluded.win_loss,
         review_notes=excluded.review_notes,
-        recorded_at=excluded.recorded_at
+        recorded_at=excluded.recorded_at,
+        strategy=excluded.strategy,
+        entry_date=excluded.entry_date,
+        entry_price=excluded.entry_price,
+        exit_date=excluded.exit_date,
+        exit_price=excluded.exit_price,
+        exit_reason=excluded.exit_reason
     """, {
         "prediction_id": data["prediction_id"],
         "earnings_actual_date": data["earnings_actual_date"],
@@ -216,7 +268,13 @@ def add_or_update_result(data: Dict[str, Any]) -> int:
         "earnings_result_type": data.get("earnings_result_type", ""),
         "win_loss": data.get("win_loss", "WIN"),
         "review_notes": data.get("review_notes", ""),
-        "recorded_at": now_str
+        "recorded_at": now_str,
+        "strategy": data.get("strategy", "") or "",
+        "entry_date": data.get("entry_date", "") or "",
+        "entry_price": _opt_float(data.get("entry_price")),
+        "exit_date": data.get("exit_date", "") or "",
+        "exit_price": _opt_float(data.get("exit_price")),
+        "exit_reason": data.get("exit_reason", "") or ""
     })
     res_id = cursor.lastrowid
 
@@ -232,6 +290,7 @@ def add_or_update_result(data: Dict[str, Any]) -> int:
 
 def get_all_records(season_id: Optional[str] = None) -> List[Dict[str, Any]]:
     """予測と結果を結合した一覧を取得"""
+    _ensure_schema()
     conn = get_connection()
     cursor = conn.cursor()
 
@@ -241,11 +300,13 @@ def get_all_records(season_id: Optional[str] = None) -> List[Dict[str, Any]]:
         p.pick_date, p.earnings_date, p.current_price, p.target_price,
         p.stop_loss, p.expected_return_pct, p.risk_reward_ratio,
         p.technical_pattern, p.progress_rate, p.consensus_status,
-        p.notes AS pred_notes, p.status, p.created_at,
+        p.notes AS pred_notes, p.status, p.created_at, p.strategy,
         r.id AS res_id, r.earnings_actual_date, r.post_open_price,
         r.week_high_price, r.week_low_price, r.week_close_price,
         r.max_gain_pct, r.actual_return_pct, r.target_hit, r.stop_hit,
-        r.earnings_result_type, r.win_loss, r.review_notes, r.recorded_at
+        r.earnings_result_type, r.win_loss, r.review_notes, r.recorded_at,
+        r.strategy AS result_strategy, r.entry_date, r.entry_price,
+        r.exit_date, r.exit_price, r.exit_reason
     FROM predictions p
     LEFT JOIN results r ON p.id = r.prediction_id
     """

@@ -12,6 +12,7 @@ ETF/REIT/新株予約権等は除外し、普通株式のみを対象とする�
 import os
 import time
 import json
+import threading
 import urllib.request
 from datetime import datetime, timedelta
 from typing import List, Dict, Any, Optional
@@ -21,6 +22,7 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.path.join(BASE_DIR, "data")
 CACHE_FILE = os.path.join(DATA_DIR, "tse_universe_cache.json")
 JPX_EXCEL_LOCAL = os.path.join(DATA_DIR, "data_j.xlsx")
+_UNIVERSE_LOCK = threading.Lock()
 
 # JPX公式の上場銘柄一覧ダウンロードURL (現在はxlsx形式)
 JPX_LISTED_URL = "https://www.jpx.co.jp/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xlsx"
@@ -39,8 +41,10 @@ def _download_jpx_excel() -> Optional[str]:
         req = urllib.request.Request(JPX_LISTED_URL, headers=headers)
         with urllib.request.urlopen(req, timeout=30) as response:
             data = response.read()
-            with open(JPX_EXCEL_LOCAL, "wb") as f:
+            tmp_path = JPX_EXCEL_LOCAL + f".{threading.get_ident()}.tmp"
+            with open(tmp_path, "wb") as f:
                 f.write(data)
+            os.replace(tmp_path, JPX_EXCEL_LOCAL)
         print(f"[universe] JPX Excelダウンロード成功: {len(data)} bytes")
         return JPX_EXCEL_LOCAL
     except Exception as e:
@@ -65,10 +69,13 @@ def _parse_jpx_excel(file_path: str) -> List[Dict[str, str]]:
     - 規模区分
     """
     try:
-        df = pd.read_excel(file_path)
-    except Exception as e:
-        print(f"[universe] Excelパース失敗: {e}")
-        return []
+        df = pd.read_excel(file_path, engine="openpyxl")
+    except Exception:
+        try:
+            df = pd.read_excel(file_path)
+        except Exception as e:
+            print(f"[universe] Excelパース失敗: {e}")
+            return []
 
     # 列名を正規化（JPXのExcelは日本語列名）
     columns = list(df.columns)
@@ -167,38 +174,38 @@ def get_all_tse_stocks(force_refresh: bool = False) -> List[Dict[str, str]]:
     Returns:
         list of dict: [{"code": "6501", "name": "日立製作所", "market": "プライム", "sector": "電気機器"}, ...]
     """
-    # 1. キャッシュチェック
-    if not force_refresh:
-        cache = _load_cache()
-        if cache and cache.get("stocks"):
-            return cache["stocks"]
+    with _UNIVERSE_LOCK:
+        # 1. キャッシュチェック
+        if not force_refresh:
+            cache = _load_cache()
+            if cache and cache.get("stocks"):
+                return cache["stocks"]
 
-    # 2. JPX Excelの取得（ローカルにあればそれを使う、なければダウンロード）
-    excel_path = None
-    if os.path.exists(JPX_EXCEL_LOCAL):
-        # ローカルファイルの鮮度チェック（7日以内なら再ダウンロードしない）
-        mod_time = datetime.fromtimestamp(os.path.getmtime(JPX_EXCEL_LOCAL))
-        if datetime.now() - mod_time < timedelta(days=7):
-            excel_path = JPX_EXCEL_LOCAL
+        # 2. JPX Excelの取得（ローカルにあればそれを使う、なければダウンロード）
+        excel_path = None
+        if os.path.exists(JPX_EXCEL_LOCAL):
+            mod_time = datetime.fromtimestamp(os.path.getmtime(JPX_EXCEL_LOCAL))
+            if datetime.now() - mod_time < timedelta(days=7):
+                excel_path = JPX_EXCEL_LOCAL
+            else:
+                excel_path = _download_jpx_excel() or JPX_EXCEL_LOCAL
         else:
-            excel_path = _download_jpx_excel() or JPX_EXCEL_LOCAL
-    else:
-        excel_path = _download_jpx_excel()
+            excel_path = _download_jpx_excel()
 
-    if not excel_path or not os.path.exists(excel_path):
-        print("[universe] JPX Excelが取得できません。フォールバック銘柄リストを使用します。")
-        return _get_fallback_tickers()
+        if not excel_path or not os.path.exists(excel_path):
+            print("[universe] JPX Excelが取得できません。フォールバック銘柄リストを使用します。")
+            return _get_fallback_tickers()
 
-    # 3. パース
-    stocks = _parse_jpx_excel(excel_path)
-    if not stocks:
-        print("[universe] Excelのパースに失敗しました。フォールバック銘柄リストを使用します。")
-        return _get_fallback_tickers()
+        # 3. パース
+        stocks = _parse_jpx_excel(excel_path)
+        if not stocks:
+            print("[universe] Excelのパースに失敗しました。フォールバック銘柄リストを使用します。")
+            return _get_fallback_tickers()
 
-    # 4. キャッシュ保存
-    _save_cache(stocks)
-    print(f"[universe] 東証普通株式 {len(stocks)} 銘柄を取得しました。")
-    return stocks
+        # 4. キャッシュ保存
+        _save_cache(stocks)
+        print(f"[universe] 東証普通株式 {len(stocks)} 銘柄を取得しました。")
+        return stocks
 
 
 def get_all_tse_tickers(force_refresh: bool = False) -> List[str]:
@@ -207,13 +214,18 @@ def get_all_tse_tickers(force_refresh: bool = False) -> List[str]:
     return [s["code"] for s in stocks]
 
 
+_STOCK_MAP_CACHE: Optional[Dict[str, Dict[str, str]]] = None
+
+
 def get_stock_info(code: str) -> Optional[Dict[str, str]]:
     """銘柄コードから銘柄情報を検索"""
-    stocks = get_all_tse_stocks()
-    for s in stocks:
-        if s["code"] == code:
-            return s
-    return None
+    global _STOCK_MAP_CACHE
+    if _STOCK_MAP_CACHE is None:
+        stocks = get_all_tse_stocks()
+        with _UNIVERSE_LOCK:
+            if _STOCK_MAP_CACHE is None:
+                _STOCK_MAP_CACHE = {s["code"]: s for s in stocks}
+    return _STOCK_MAP_CACHE.get(str(code).strip())
 
 
 def _get_fallback_tickers() -> List[Dict[str, str]]:
