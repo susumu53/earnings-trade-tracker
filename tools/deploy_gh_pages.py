@@ -57,9 +57,15 @@ def run_git(args, cwd=BASE_DIR):
     return res.stdout.strip()
 
 
-def deploy_to_gh_pages(skip_export: bool = False):
+def deploy_to_gh_pages(skip_export: bool = False, refresh_net_cash: bool = False):
     if not skip_export:
         export_dashboard_data()
+
+    net_cash_json = os.path.join(BASE_DIR, "web", "data", "net_cash_stocks.json")
+    if refresh_net_cash or not os.path.exists(net_cash_json):
+        from tools.net_cash_scanner import scan_all_tse_net_cash_stocks, export_net_cash_outputs
+        nc_res = scan_all_tse_net_cash_stocks(force_refresh=refresh_net_cash)
+        export_net_cash_outputs(nc_res)
 
     web_dir = os.path.join(BASE_DIR, "web")
     wt_dir = os.path.join(tempfile.gettempdir(), "ett_gh_pages_deploy")
@@ -100,4 +106,7 @@ def deploy_to_gh_pages(skip_export: bool = False):
 
 
 if __name__ == "__main__":
-    deploy_to_gh_pages(skip_export=("--skip-export" in sys.argv))
+    deploy_to_gh_pages(
+        skip_export=("--skip-export" in sys.argv),
+        refresh_net_cash=("--refresh-net-cash" in sys.argv),
+    )

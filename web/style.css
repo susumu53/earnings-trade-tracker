@@ -1435,6 +1435,53 @@ label {
   flex-wrap: nowrap;
 }
 
+/* 実質ネットキャッシュ株タブ用バッジ＆ゲージ */
+.nc-ratio-badge {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-weight: 800;
+  font-size: 13px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: rgba(16, 185, 129, 0.16);
+  color: #34d399;
+  border: 1px solid rgba(16, 185, 129, 0.35);
+}
+.nc-ratio-badge.nc-super {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fbbf24;
+  border-color: rgba(245, 158, 11, 0.5);
+  box-shadow: 0 0 10px rgba(245, 158, 11, 0.2);
+}
+.nc-bar-track {
+  width: 90px;
+  height: 5px;
+  background: rgba(255, 255, 255, 0.08);
+  border-radius: 3px;
+  overflow: hidden;
+  margin-top: 4px;
+}
+.nc-bar-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #10b981, #38bdf8);
+  border-radius: 3px;
+}
+.nc-prof-tag {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.nc-prof-ok {
+  background: rgba(16, 185, 129, 0.15);
+  color: #34d399;
+}
+.nc-prof-warn {
+  background: rgba(244, 63, 94, 0.15);
+  color: #fb7185;
+}
+
 
 /* ================================================================
    スマートフォン・モバイル完全最適化レスポンシブスタイル

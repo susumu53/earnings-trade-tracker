@@ -10,6 +10,7 @@ ETF/REIT/新株予約権等は除外し、普通株式のみを対象とする�
 """
 
 import os
+import re
 import time
 import json
 import threading
@@ -112,21 +113,21 @@ def _parse_jpx_excel(file_path: str) -> List[Dict[str, str]]:
     for _, row in df.iterrows():
         code_raw = str(row.get(code_col, "")).strip()
 
-        # 4桁の数字のみを普通株式と判定（ETF等は5桁以上やアルファベット含み）
-        if not code_raw.isdigit():
-            continue
-        if len(code_raw) != 4:
+        # 4桁の数字または英数字コード（例: 296A, 130A）を普通株式候補と判定
+        if not re.match(r"^[0-9]{3}[0-9A-Z]$", code_raw):
             continue
 
         name = str(row.get(name_col, "")).strip() if name_col else ""
         market = str(row.get(market_col, "")).strip() if market_col else ""
         sector = str(row.get(sector_col, "")).strip() if sector_col else ""
 
-        # 市場区分でフィルタ: 「内国株式」「プライム」「スタンダード」「グロース」を含む行のみ
-        # ETF/ETN/REIT/新株予約権等を除外
+        # 市場区分でフィルタ: 東証プライム・スタンダード・グロースの内国普通株式のみ対象
+        # （ETF/ETN/REIT/PRO Market/出資証券/外国株式を除外）
         market_lower = market.lower()
-        exclude_keywords = ["etf", "etn", "reit", "出資証券", "新株予約権", "優先株", "受益証券"]
+        exclude_keywords = ["etf", "etn", "reit", "pro market", "外国株式", "出資証券", "新株予約権", "優先株", "受益証券"]
         if any(kw in market_lower or kw in market for kw in exclude_keywords):
+            continue
+        if market and not any(m in market for m in ("プライム", "スタンダード", "グロース", "内国株式")):
             continue
 
         stocks.append({
@@ -146,6 +147,8 @@ def _load_cache() -> Optional[Dict[str, Any]]:
     try:
         with open(CACHE_FILE, "r", encoding="utf-8") as f:
             cache = json.load(f)
+        if cache.get("schema_version") != 2:
+            return None
         # TTLチェック
         cached_at = datetime.fromisoformat(cache.get("cached_at", "2000-01-01"))
         if datetime.now() - cached_at > timedelta(seconds=CACHE_TTL_SECONDS):
@@ -159,6 +162,7 @@ def _save_cache(stocks: List[Dict[str, str]]):
     """キャッシュファイルに保存"""
     os.makedirs(DATA_DIR, exist_ok=True)
     cache = {
+        "schema_version": 2,
         "cached_at": datetime.now().isoformat(),
         "count": len(stocks),
         "stocks": stocks
