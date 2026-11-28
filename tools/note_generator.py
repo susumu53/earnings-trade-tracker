@@ -260,8 +260,22 @@ def _describe_week_overview(sorted_opps: List[Dict[str, Any]], week_str: str) ->
 
     mix_text = "、".join(mix_parts)
     date_span = f"{first_ed}〜{last_ed}" if first_ed and last_ed and first_ed != last_ed else first_ed
+    upcoming_dates = [
+        str(o.get("earnings_date", "")).strip()
+        for o in sorted_opps
+        if o.get("earnings_date") and o.get("days_until_earnings", 0) >= 0
+    ]
+    if count_c > 0 and any(o.get("days_until_earnings", 0) < 0 for o in sorted_opps) and upcoming_dates:
+        up_span = (
+            f"{upcoming_dates[0]}〜{upcoming_dates[-1]}"
+            if upcoming_dates[0] != upcoming_dates[-1]
+            else upcoming_dates[0]
+        )
+        span_label = f"直近の好決算発表済み銘柄および **{up_span}** 発表予定銘柄"
+    else:
+        span_label = f"対象期間（**{date_span}** 発表予定）"
     lines.append(
-        f"今回のスクリーニングでは、対象期間（**{date_span}** 発表予定）の中から厳しい流動性・リスクリワード基準をクリアした "
+        f"今回のスクリーニングでは、{span_label}の中から厳しい流動性・リスクリワード基準をクリアした "
         f"**{len(sorted_opps)} 銘柄** が残りました。内訳は{mix_text}という布陣です。"
     )
     lines.append("")
@@ -568,16 +582,20 @@ def _build_stock_narrative(
             f"途中で **損切りライン {stop_str}（{loss_pct_str}）** を下回った場合はルール通り撤退し、リスクリワード比 **1 : {rr}** を維持します。"
         )
 
-    gap_cap_note = f"（東証ストップ安1回分の窓開けでも損失が約{plan.get('limit_down_risk', 0):,}円＝元本3%以内に収まるようロット上限を制限済み）" if plan.get("gap_capped") else ""
+    gap_cap_note = (
+        f"なお、東証ストップ安1回分の窓開けを被弾しても損失が約{plan.get('limit_down_risk', 0):,}円（元本3%以内）に収まるようロット上限を自動制限しています。"
+        if plan.get("gap_capped")
+        else ""
+    )
     if plan["odd_lot"]:
         sizing_story = (
             f"100万円元本・2%損失ルールで逆算すると、100株単位では最大リスクが超過するため、"
-            f"**{plan['shares']:,} 株の単元未満株（ミニ株）**（買付代金 約{plan['cost']:,}円 / 通常損切りリスク {plan['risk']:,}円）{gap_cap_note}での調整を推奨します。"
+            f"**{plan['shares']:,} 株の単元未満株（ミニ株）**（買付代金 約{plan['cost']:,}円 / 通常損切りリスク {plan['risk']:,}円）での調整を推奨します。{gap_cap_note}"
         )
     else:
         sizing_story = (
             f"100万円元本の2%損失ルールに当てはめると、**{plan['shares']:,} 株**（買付代金 約{plan['cost']:,}円 / 資金比率 {round(plan['cost'] / 10000, 1)}% / "
-            f"最大許容リスク {plan['risk']:,}円）{gap_cap_note}が適正サイズとなり、通常の単元株取引でそのまま発注できます。"
+            f"最大許容リスク {plan['risk']:,}円）が適正サイズとなり、通常の単元株取引でそのまま発注できます。{gap_cap_note}"
         )
 
     if is_selected:
@@ -591,7 +609,7 @@ def _build_stock_narrative(
     lines.append("")
 
     # --- 事後検証スクリプト (tools/note_review_generator.py) 互換の4行トレード設計メモ ---
-    odd_lot_suffix = "（単元未満株・ミニ株推奨）" if plan["odd_lot"] else ""
+    odd_lot_prefix = "単元未満株・ミニ株推奨・" if plan["odd_lot"] else ""
     lines.append(f"> **📌 [{t}] {name} トレード設計メモ**")
     lines.append(f"> - **決算発表予定日**: **{edate}**（{days_memo_str}） / **総合スコア**: **{score} 点**（{rank}）")
     lines.append(
@@ -599,7 +617,7 @@ def _build_stock_narrative(
         f"**損切りライン**: **{stop_str}**（{loss_pct_str}・RR比 **1:{rr}**）"
     )
     lines.append(
-        f"> - **推奨買付株数**: **{plan['shares']:,} 株**{odd_lot_suffix}（約 {plan['cost']:,} 円 / 最大許容リスク **{plan['risk']:,} 円**）"
+        f"> - **推奨買付株数**: **{plan['shares']:,} 株**（{odd_lot_prefix}約 {plan['cost']:,} 円 / 最大許容リスク **{plan['risk']:,} 円**）"
     )
     lines.append(f"> - **ポートフォリオ位置付け**: {slot_memo}")
     lines.append("")
@@ -729,8 +747,14 @@ def generate_note_markdown(opportunities: List[Dict[str, Any]], week_info: Dict[
         plan_by_ticker = {str(o["ticker"]): p for o, p in zip(sorted_opps, plans)}
         selected_set = set(pf["selected"])
         ordered_opps = (
-            [o for o in sorted_opps if str(o["ticker"]) in selected_set]
-            + [o for o in sorted_opps if str(o["ticker"]) not in selected_set]
+            sorted(
+                [o for o in sorted_opps if str(o["ticker"]) in selected_set],
+                key=lambda x: (-_safe_num(x.get("score")), x.get("days_until_earnings", 99)),
+            )
+            + sorted(
+                [o for o in sorted_opps if str(o["ticker"]) not in selected_set],
+                key=lambda x: (-_safe_num(x.get("score")), x.get("days_until_earnings", 99)),
+            )
         )
 
         # メイン枠・控え枠別の見やすい2行カードリスト
@@ -781,7 +805,12 @@ def copy_to_clipboard(text: str):
             print(f"[クリップボードコピー失敗] {e}")
 
 
-def run_weekly_note_generation(target_days_min: int = 2, target_days_max: int = 14, open_file: bool = True) -> str:
+def run_weekly_note_generation(
+    target_days_min: int = 2,
+    target_days_max: int = 14,
+    open_file: bool = True,
+    force_refresh: bool = True,
+) -> str:
     print("=" * 65)
     print("  📝 週刊note記事 自動生成エンジン 起動中...")
     print(f"  決算対象範囲: {target_days_min}日後 〜 {target_days_max}日後（来週発表予定企業）")
@@ -790,9 +819,9 @@ def run_weekly_note_generation(target_days_min: int = 2, target_days_max: int = 
     init_db()
     week_info = get_upcoming_week_dates()
 
-    # 1. 銘柄スキャン＆スクリーニング (force_refresh=True, 候補プールを広めに取得)
+    # 1. 銘柄スキャン＆スクリーニング (候補プールを広めに取得)
     print("🔍 東証全銘柄から来週決算の注目企業をスクリーニング中...")
-    all_opps = auto_screen_upcoming_opportunities(max_results=60, force_refresh=True)
+    all_opps = auto_screen_upcoming_opportunities(max_results=60, force_refresh=force_refresh)
 
     # 2. 決算1週間前（target_days_min <= days <= target_days_max）＋ 真の戦略C（直近7日以内の好決算・上方修正PEAD）を抽出
     target_opps = [
