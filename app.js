@@ -30,6 +30,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   initEventListeners();
   await checkAndInitStaticMode();
   await loadData();
+  loadNetCashData();
 });
 
 // ==========================================================
@@ -877,6 +878,9 @@ function initTabs() {
 
       if (tab.dataset.tab === 'tab-insights') {
         loadAnalysis();
+      } else if (tab.dataset.tab === 'tab-net-cash') {
+        if (!netCashLoaded) loadNetCashData();
+        else renderNetCashTable();
       }
     });
   });
@@ -2599,4 +2603,249 @@ document.addEventListener('DOMContentLoaded', () => {
   ['pos-m-capital', 'pos-m-risk'].forEach(id => {
     document.getElementById(id)?.addEventListener('input', recalculateModalPosition);
   });
+
+  initNetCashControls();
 });
+
+// ================================================================
+// 💰 東証全銘柄「実質ネットキャッシュ株（現金≧時価総額）」タブ制御
+// ================================================================
+let netCashPayload = null;
+let netCashLoaded = false;
+let currentNcFilter = 'all';
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function initNetCashControls() {
+  document.querySelectorAll('#nc-filter-chips .filter-chip').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('#nc-filter-chips .filter-chip').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      currentNcFilter = btn.dataset.ncFilter || 'all';
+      renderNetCashTable();
+    });
+  });
+
+  document.getElementById('nc-search-input')?.addEventListener('input', renderNetCashTable);
+  document.getElementById('nc-sector-select')?.addEventListener('change', renderNetCashTable);
+  document.getElementById('nc-sort-select')?.addEventListener('change', renderNetCashTable);
+  document.getElementById('btn-nc-export-csv')?.addEventListener('click', exportNetCashCsvClient);
+}
+
+async function loadNetCashData() {
+  try {
+    const res = await fetch(`./data/net_cash_stocks.json?t=${Date.now()}`, { cache: 'no-store' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    netCashPayload = await res.json();
+    netCashLoaded = true;
+    populateNetCashSummaryAndFilters();
+    renderNetCashTable();
+  } catch (err) {
+    console.warn('Net cash data load skipped or pending:', err);
+    const tbody = document.getElementById('net-cash-tbody');
+    if (tbody) {
+      tbody.innerHTML = `<tr><td colspan="11" style="text-align:center; padding:30px; color:var(--text-dim);">実質ネットキャッシュ株データ (data/net_cash_stocks.json) がまだ生成されていません。<code>実質ネットキャッシュ株スキャン.bat</code> を実行してください。</td></tr>`;
+    }
+  }
+}
+
+function populateNetCashSummaryAndFilters() {
+  if (!netCashPayload) return;
+  const s = netCashPayload.summary || {};
+  const stocks = netCashPayload.stocks || [];
+
+  const badge = document.getElementById('badge-netcash');
+  if (badge) badge.textContent = stocks.length;
+
+  const upd = document.getElementById('nc-updated-label');
+  if (upd && s.updated_at) upd.textContent = `(最終全件スキャン: ${s.updated_at})`;
+
+  const elScanned = document.getElementById('nc-kpi-scanned');
+  const elMatched = document.getElementById('nc-kpi-matched');
+  const elProf = document.getElementById('nc-kpi-profitable');
+  const elDebtFree = document.getElementById('nc-kpi-debtfree');
+  const elPbr = document.getElementById('nc-kpi-pbr');
+
+  if (elScanned) elScanned.textContent = `${(s.valid_evaluated_count || 0).toLocaleString()} 社`;
+  if (elMatched) elMatched.textContent = `${stocks.length.toLocaleString()} 社`;
+  if (elProf) elProf.textContent = `${(s.profitable_matched_count || 0).toLocaleString()} 社`;
+  if (elDebtFree) elDebtFree.textContent = `${(s.debt_free_matched_count || 0).toLocaleString()} 社`;
+  if (elPbr) elPbr.textContent = s.median_pbr !== null && s.median_pbr !== undefined ? `${s.median_pbr} 倍` : '--';
+
+  const secSelect = document.getElementById('nc-sector-select');
+  if (secSelect) {
+    const prevVal = secSelect.value;
+    const secCounts = {};
+    stocks.forEach(r => {
+      const sec = r.sector || 'その他';
+      secCounts[sec] = (secCounts[sec] || 0) + 1;
+    });
+    const sortedSecs = Object.entries(secCounts).sort((a, b) => b[1] - a[1]);
+    secSelect.innerHTML = `<option value="">すべての業種 (${stocks.length}社)</option>` +
+      sortedSecs.map(([sec, cnt]) => `<option value="${escapeHtml(sec)}">${escapeHtml(sec)} (${cnt}社)</option>`).join('');
+    secSelect.value = prevVal;
+  }
+}
+
+function getFilteredAndSortedNetCashStocks() {
+  const stocks = Array.isArray(netCashPayload?.stocks) ? [...netCashPayload.stocks] : [];
+  const q = (document.getElementById('nc-search-input')?.value || '').trim().toLowerCase();
+  const sec = document.getElementById('nc-sector-select')?.value || '';
+  const sortMode = document.getElementById('nc-sort-select')?.value || 'ratio_desc';
+
+  const filtered = stocks.filter(r => {
+    if (currentNcFilter === 'profitable' && !r.is_profitable) return false;
+    if (currentNcFilter === 'super15' && (r.net_cash_ratio || 0) < 1.5) return false;
+    if (currentNcFilter === 'debtfree' && !r.is_debt_free) return false;
+    if (currentNcFilter === 'highdiv' && (r.dividend_yield_pct || 0) < 3.0) return false;
+    if (currentNcFilter === 'lowpbr' && (r.pbr === null || r.pbr === undefined || r.pbr >= 0.5)) return false;
+
+    if (sec && r.sector !== sec) return false;
+    if (q) {
+      const hay = `${r.code} ${r.name} ${r.sector} ${r.market}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  filtered.sort((a, b) => {
+    if (sortMode === 'excess_desc') return (b.excess_cash_oku || 0) - (a.excess_cash_oku || 0);
+    if (sortMode === 'pbr_asc') return (a.pbr ?? 999) - (b.pbr ?? 999);
+    if (sortMode === 'div_desc') return (b.dividend_yield_pct || 0) - (a.dividend_yield_pct || 0);
+    if (sortMode === 'mcap_asc') return (a.market_cap_oku || 0) - (b.market_cap_oku || 0);
+    if (sortMode === 'mcap_desc') return (b.market_cap_oku || 0) - (a.market_cap_oku || 0);
+    return (b.net_cash_ratio || 0) - (a.net_cash_ratio || 0);
+  });
+
+  return filtered;
+}
+
+function renderNetCashTable() {
+  const tbody = document.getElementById('net-cash-tbody');
+  if (!tbody) return;
+
+  const list = getFilteredAndSortedNetCashStocks();
+  const countSpan = document.getElementById('nc-showing-count');
+  if (countSpan && netCashPayload?.stocks) {
+    countSpan.textContent = `表示中: ${list.length} / 全 ${netCashPayload.stocks.length} 社`;
+  }
+
+  if (list.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="11" style="text-align:center; padding:30px; color:var(--text-dim);">条件に一致する実質ネットキャッシュ銘柄はありません。フィルタを変更してください。</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = list.map((r, idx) => {
+    const isSuper = (r.net_cash_ratio || 0) >= 1.5;
+    const barPct = Math.min(100, Math.round(((r.net_cash_ratio || 1) / 2.5) * 100));
+    const debtText = r.is_debt_free
+      ? `<span style="color:var(--accent-emerald); font-weight:600;">無借金 (0億)</span>`
+      : `負債 ${r.total_debt_oku.toLocaleString()}億`;
+    const pbrStr = r.pbr !== null && r.pbr !== undefined ? `${r.pbr.toFixed(2)}倍` : '--';
+    const divStr = r.dividend_yield_pct ? `${r.dividend_yield_pct.toFixed(2)}%` : '0.00%';
+    const opStr = r.operating_margins_pct !== null && r.operating_margins_pct !== undefined
+      ? `${r.operating_margins_pct >= 0 ? '+' : ''}${r.operating_margins_pct.toFixed(1)}%`
+      : '--';
+    const profBadge = r.is_profitable
+      ? `<span class="nc-prof-tag nc-prof-ok">黒字</span>`
+      : `<span class="nc-prof-tag nc-prof-warn">赤字注意</span>`;
+
+    return `
+      <tr>
+        <td style="font-family:var(--font-mono); color:var(--text-dim);">#${idx + 1}</td>
+        <td class="stock-clickable-cell" onclick="openChartModal('${escapeHtml(r.code)}')" title="クリックして6ヶ月日足チャート＆テクニカル指標を表示">
+          <strong class="stock-jump-link">${escapeHtml(r.code)} 📈</strong>
+          <span class="stock-name-label">${escapeHtml(r.name)}</span>
+        </td>
+        <td>
+          <span style="font-size:11px; color:var(--accent-cyan); font-weight:600;">${escapeHtml(r.market)}</span><br>
+          <span style="font-size:12px; color:var(--text-muted);">${escapeHtml(r.sector)}</span>
+        </td>
+        <td style="font-family:var(--font-mono); font-weight:600;">${r.current_price ? `${r.current_price.toLocaleString()}円` : '--'}</td>
+        <td style="font-family:var(--font-mono);"><strong>${r.market_cap_oku.toLocaleString()}</strong> 億円</td>
+        <td style="font-family:var(--font-mono); font-size:12px;">
+          現預金 <strong>${r.total_cash_oku.toLocaleString()}</strong>億<br>
+          <span style="color:var(--text-dim);">${debtText}</span>
+        </td>
+        <td style="font-family:var(--font-mono);">
+          <strong style="color:var(--accent-emerald); font-size:14px;">${r.net_cash_oku.toLocaleString()} 億円</strong><br>
+          <span style="font-size:11px; color:var(--text-cyan);">(時価総額+${r.excess_cash_oku.toLocaleString()}億超過)</span>
+        </td>
+        <td>
+          <span class="nc-ratio-badge ${isSuper ? 'nc-super' : ''}">${r.net_cash_ratio.toFixed(2)} 倍</span>
+          <div class="nc-bar-track"><div class="nc-bar-fill" style="width:${barPct}%;"></div></div>
+        </td>
+        <td style="font-family:var(--font-mono); font-size:12px;">
+          PBR: <strong>${pbrStr}</strong><br>
+          配当: <strong style="color:${r.dividend_yield_pct >= 3.0 ? 'var(--accent-amber)' : 'var(--text-main)'};">${divStr}</strong>
+        </td>
+        <td style="font-family:var(--font-mono); font-size:12px;">
+          ${profBadge}<br>
+          <span style="color:var(--text-muted);">営利率 ${opStr}</span>
+        </td>
+        <td>
+          <div class="row-action-btns">
+            <button class="btn btn-secondary btn-sm" onclick="openChartModal('${escapeHtml(r.code)}')">📈 チャート</button>
+            <button class="btn btn-primary btn-sm" onclick="selectStockForPrediction('${escapeHtml(r.code)}')">🎯 分析へ</button>
+          </div>
+        </td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function exportNetCashCsvClient() {
+  const list = getFilteredAndSortedNetCashStocks();
+  if (list.length === 0) {
+    alert('出力対象の銘柄がありません。');
+    return;
+  }
+  const headers = [
+    '順位', 'コード', '銘柄名', '市場', '業種', '現在株価(円)',
+    '時価総額(億円)', '現預金等(億円)', '有利子負債(億円)',
+    '実質ネットキャッシュ(億円)', '超過キャッシュ(億円)', 'NC倍率(倍)',
+    '無借金', '損益状態', 'PBR(倍)', 'PER(倍)', '配当利回り(%)', '営業利益率(%)'
+  ];
+  const csvRows = [headers.join(',')];
+  list.forEach((r, i) => {
+    const vals = [
+      i + 1,
+      r.code,
+      `"${String(r.name || '').replace(/"/g, '""')}"`,
+      r.market,
+      `"${String(r.sector || '').replace(/"/g, '""')}"`,
+      r.current_price ?? '',
+      r.market_cap_oku,
+      r.total_cash_oku,
+      r.total_debt_oku,
+      r.net_cash_oku,
+      r.excess_cash_oku,
+      r.net_cash_ratio,
+      r.is_debt_free ? '無借金' : '',
+      r.is_profitable ? '黒字' : '赤字注意',
+      r.pbr ?? '',
+      r.per ?? '',
+      r.dividend_yield_pct ?? 0,
+      r.operating_margins_pct ?? ''
+    ];
+    csvRows.push(vals.join(','));
+  });
+
+  const bom = '\uFEFF';
+  const blob = new Blob([bom + csvRows.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  const today = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  a.href = url;
+  a.download = `実質ネットキャッシュ株一覧_${today}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}

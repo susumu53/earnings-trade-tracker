@@ -49,6 +49,9 @@
       <button class="tab-btn" data-tab="tab-insights">
         <span class="icon">📊</span> 次期シーズン学習・勝率分析
       </button>
+      <button class="tab-btn" data-tab="tab-net-cash">
+        <span class="icon">💰</span> 実質ネットキャッシュ株 <span class="badge" id="badge-netcash">0</span>
+      </button>
     </nav>
 
     <!-- メインコンテンツ -->
@@ -457,6 +460,97 @@
             <div class="reviews-list" id="reviews-div">
               <!-- 動的生成 -->
             </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- タブ4: 東証全銘柄 実質ネットキャッシュ株（現金≧時価総額）スクリーナー -->
+      <section id="tab-net-cash" class="tab-pane">
+        <div class="strategy-guide-banner" style="border-left-color: var(--accent-emerald); margin-bottom: 16px;">
+          <span style="font-size:20px;">💰</span>
+          <div>
+            <strong>【東証全上場・実質ネットキャッシュ株スキャナー】</strong>
+            抽出定義：<code>実質ネットキャッシュ ＝ (現預金＋短期有価証券) − 有利子負債 ≧ 時価総額</code>（銀行・証券・保険・その他金融業は除外）。
+            借金をすべて完済しても、なお<strong>時価総額以上の現金</strong>が手元に残る「実質タダ以下で買えるキャッシュリッチ企業」の全件リストです。
+            <span id="nc-updated-label" style="color:var(--text-dim); font-size:12px; margin-left:8px;"></span>
+          </div>
+        </div>
+
+        <div class="mini-kpi-row">
+          <div class="mini-kpi-card">
+            <span class="kpi-label">東証走査社数 (金融除く)</span>
+            <span class="kpi-val" id="nc-kpi-scanned">--</span>
+          </div>
+          <div class="mini-kpi-card highlight">
+            <span class="kpi-label">実質NC≧時価総額 該当</span>
+            <span class="kpi-val" id="nc-kpi-matched">--</span>
+          </div>
+          <div class="mini-kpi-card success">
+            <span class="kpi-label">うち営業黒字 (優良厳選)</span>
+            <span class="kpi-val" id="nc-kpi-profitable">--</span>
+          </div>
+          <div class="mini-kpi-card">
+            <span class="kpi-label">完全無借金企業</span>
+            <span class="kpi-val" id="nc-kpi-debtfree">--</span>
+          </div>
+          <div class="mini-kpi-card">
+            <span class="kpi-label">該当銘柄 中央値PBR</span>
+            <span class="kpi-val" id="nc-kpi-pbr">--</span>
+          </div>
+        </div>
+
+        <div class="card table-card">
+          <div class="card-header" style="flex-wrap:wrap; gap:12px;">
+            <div>
+              <h3>💎 時価総額以上の実質現金を保有する全企業一覧 <span id="nc-showing-count" style="font-size:13px; color:var(--accent-cyan); font-weight:600; margin-left:8px;"></span></h3>
+            </div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+              <input type="text" id="nc-search-input" class="input-text input-sm" placeholder="🔍 コード・社名・業種検索..." style="width:200px;">
+              <select id="nc-sector-select" class="select-input" style="padding:6px 10px; font-size:12px;">
+                <option value="">すべての業種</option>
+              </select>
+              <select id="nc-sort-select" class="select-input" style="padding:6px 10px; font-size:12px;">
+                <option value="ratio_desc">NC倍率が高い順</option>
+                <option value="excess_desc">超過キャッシュ額が大きい順</option>
+                <option value="pbr_asc">PBRが低い順</option>
+                <option value="div_desc">配当利回りが高い順</option>
+                <option value="mcap_asc">時価総額が小さい順</option>
+                <option value="mcap_desc">時価総額が大きい順</option>
+              </select>
+              <button type="button" id="btn-nc-export-csv" class="btn btn-secondary btn-sm">📥 CSVダウンロード</button>
+            </div>
+          </div>
+
+          <div class="filter-group" id="nc-filter-chips" style="padding: 0 18px 12px; display:flex; flex-wrap:wrap; gap:8px;">
+            <button type="button" class="filter-chip active" data-nc-filter="all">すべて (NC≧1.0倍)</button>
+            <button type="button" class="filter-chip" data-nc-filter="profitable">✨ 営業黒字のみ (赤字バイオ等除外)</button>
+            <button type="button" class="filter-chip" data-nc-filter="super15">🏆 超割安 (NC≧1.5倍)</button>
+            <button type="button" class="filter-chip" data-nc-filter="debtfree">💎 完全無借金 (有利子負債0)</button>
+            <button type="button" class="filter-chip" data-nc-filter="highdiv">🎁 配当利回り 3.0%以上</button>
+            <button type="button" class="filter-chip" data-nc-filter="lowpbr">🔥 PBR 0.5倍未満</button>
+          </div>
+
+          <div class="table-wrapper">
+            <table class="data-table" id="table-net-cash">
+              <thead>
+                <tr>
+                  <th>順位</th>
+                  <th>コード / 銘柄 <span style="font-size:11px; color:var(--accent-cyan); font-weight:normal;">(クリックでチャート)</span></th>
+                  <th>市場 / 業種</th>
+                  <th>現在株価</th>
+                  <th>時価総額</th>
+                  <th>現預金等 − 有利子負債</th>
+                  <th>実質ネットキャッシュ (超過額)</th>
+                  <th>NC倍率</th>
+                  <th>PBR / 配当利回り</th>
+                  <th>営業利益率 / 状態</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="net-cash-tbody">
+                <tr><td colspan="11" style="text-align:center; padding:30px; color:var(--text-dim);">データを読み込み中...</td></tr>
+              </tbody>
+            </table>
           </div>
         </div>
       </section>
