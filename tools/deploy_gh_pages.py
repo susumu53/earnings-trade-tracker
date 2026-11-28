@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+GitHub Pages (gh-pagesブランチ) ワンクリック自動更新＆デプロイスクリプト
+1. export_dashboard.py を実行して最新データ・チャート・自動検証結果を生成
+2. 一時worktree経由で ./web を gh-pages ブランチへコミット＆Push
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import datetime
+
+if sys.platform == "win32":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.append(BASE_DIR)
+
+from tools.export_dashboard import export_dashboard_data
+
+
+def run_git(args, cwd=BASE_DIR):
+    res = subprocess.run(["git"] + args, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if res.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed:\n{res.stderr}")
+    return res.stdout.strip()
+
+
+def deploy_to_gh_pages():
+    export_dashboard_data()
+
+    web_dir = os.path.join(BASE_DIR, "web")
+    wt_dir = os.path.join(tempfile.gettempdir(), "ett_gh_pages_deploy")
+    if os.path.exists(wt_dir):
+        subprocess.run(["git", "worktree", "remove", "--force", wt_dir], cwd=BASE_DIR, capture_output=True)
+        shutil.rmtree(wt_dir, ignore_errors=True)
+
+    print("\n🚀 GitHub Pages (gh-pagesブランチ) へデプロイ中...")
+    run_git(["fetch", "origin", "gh-pages"])
+    run_git(["branch", "-f", "gh-pages", "origin/gh-pages"])
+    run_git(["worktree", "add", wt_dir, "gh-pages"])
+
+    try:
+        for item in os.listdir(web_dir):
+            src = os.path.join(web_dir, item)
+            dst = os.path.join(wt_dir, item)
+            if os.path.isdir(src):
+                if os.path.exists(dst):
+                    shutil.rmtree(dst)
+                shutil.copytree(src, dst)
+            else:
+                shutil.copy2(src, dst)
+
+        run_git(["add", "-A"], cwd=wt_dir)
+        status = run_git(["status", "--porcelain"], cwd=wt_dir)
+        if not status:
+            print("ℹ️ 変更差分はありません（すでに最新です）。")
+            return
+
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M")
+        run_git(["commit", "-m", f"chore(pages): update dashboard data ({ts})"], cwd=wt_dir)
+        run_git(["push", "origin", "gh-pages"], cwd=wt_dir)
+        print("✅ GitHub Pages の更新が完了しました！")
+        print("   URL: https://susumu53.github.io/earnings-trade-tracker/")
+    finally:
+        subprocess.run(["git", "worktree", "remove", "--force", wt_dir], cwd=BASE_DIR, capture_output=True)
+        shutil.rmtree(wt_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    deploy_to_gh_pages()
