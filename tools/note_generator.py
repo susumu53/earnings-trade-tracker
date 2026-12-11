@@ -413,7 +413,8 @@ def _build_stock_narrative(
     wt = o.get("wave_targets", {}) or {}
 
     lines: List[str] = []
-    lines.append(f"### {idx}. 【{strat}】[{t}] {name}（{sector}）")
+    header_target = f"{name[:-1]}・{sector}）" if str(name).endswith("）") else f"{name}（{sector}）"
+    lines.append(f"### {idx}. 【{strat}】[{t}] {header_target}")
     lines.append("")
 
     # --- 第1段落：注目背景と業績ファンダメンタルズ ---
@@ -545,6 +546,13 @@ def _build_stock_narrative(
     lines.append("")
 
     # --- 第3段落：売買シナリオ・リスク設計・資金管理 ---
+    if half_target and cur_price and target and _safe_num(cur_price) > 0 and _safe_num(target) > _safe_num(cur_price):
+        c_val = _safe_num(cur_price)
+        t_val = _safe_num(target)
+        h_val = _safe_num(half_target)
+        if h_val <= c_val or h_val >= t_val:
+            half_target = round((c_val + t_val) / 2.0)
+
     target_str = format_currency(target)
     half_str = format_currency(half_target) if half_target else ""
     stop_str = format_currency(stop)
