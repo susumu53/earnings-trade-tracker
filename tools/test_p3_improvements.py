@@ -168,6 +168,119 @@ def test_j_reit_unit_shares_and_position_plan():
     assert plan["odd_lot"] is False
 
 
+def test_odd_lot_risk_compression_and_full_unit_priority():
+    from tools.note_generator import compute_position_plan, summarize_portfolio
+
+    # [141A] トライアルHD相当（4,210円・損切り3,894円 -> 1株幅316円）：1.4%圧縮(14,000円/316円 = 44株)
+    opp_odd = {
+        "ticker": "141A",
+        "name": "トライアルホールディングス",
+        "sector": "小売業",
+        "strategy": "C",
+        "score": 81.0,
+        "current_price": 4210,
+        "stop_loss": 3894,
+        "target_price": 4826,
+        "risk_reward_ratio": 1.95,
+        "avg_turnover_25d": 1_500_000_000,
+    }
+    plan_odd = compute_position_plan(opp_odd)
+    assert plan_odd["odd_lot"] is True
+    assert plan_odd["shares"] == 44
+    assert plan_odd["risk"] <= 14_000
+
+    # 単元株(78pt + ボーナス5pt = 83pt)は、わずかにスコアが高い単元未満株(81pt)より優先順位が上に来る
+    opp_unit = {
+        "ticker": "9934",
+        "name": "因幡電機産業",
+        "sector": "卸売業",
+        "strategy": "C",
+        "score": 78.0,
+        "current_price": 2712,
+        "stop_loss": 2584,
+        "target_price": 2901,
+        "risk_reward_ratio": 1.5,
+        "avg_turnover_25d": 500_000_000,
+    }
+    plan_unit = compute_position_plan(opp_unit)
+    assert plan_unit["odd_lot"] is False
+    pf = summarize_portfolio([opp_odd, opp_unit], [plan_odd, plan_unit])
+    assert pf["selected"] == ["9934", "141A"]
+
+
+def test_strategy_b_overheating_and_slot_cap():
+    from tools.auto_screener import evaluate_strategy_b
+    from tools.note_generator import compute_position_plan, summarize_portfolio
+
+    res_hot = evaluate_strategy_b(
+        {
+            "current_price": 679.0,
+            "expected_return_pct": 18.0,
+            "risk_reward_ratio": 2.4,
+            "technical_pattern": "直近高値ブレイク型",
+            "ma25": 526.0,
+            "ma75": 500.0,
+            "ma25_bias_pct": 29.1,
+            "volume_ratio": 2.0,
+            "market_cap": 15_000_000_000,
+            "revision_stars": 4,
+        },
+        days_until=4,
+        business_days_until=3,
+    )
+    assert res_hot["breakdown"].get("overheated_penalty") == -40.0
+
+    # 戦略Bの同時保有上限は最大2銘柄、かつ25MA乖離+15%超は採用されない
+    b_opps = [
+        {"ticker": "B1", "name": "B1", "strategy": "B", "score": 92.0, "current_price": 1000, "stop_loss": 930, "target_price": 1150, "risk_reward_ratio": 2.1, "avg_turnover_25d": 300_000_000, "ma25_bias_pct": 8.0},
+        {"ticker": "B2", "name": "B2", "strategy": "B", "score": 89.0, "current_price": 1000, "stop_loss": 930, "target_price": 1150, "risk_reward_ratio": 2.1, "avg_turnover_25d": 300_000_000, "ma25_bias_pct": 10.0},
+        {"ticker": "B3", "name": "B3", "strategy": "B", "score": 88.0, "current_price": 1000, "stop_loss": 930, "target_price": 1150, "risk_reward_ratio": 2.1, "avg_turnover_25d": 300_000_000, "ma25_bias_pct": 9.0},
+        {"ticker": "BHOT", "name": "BHOT", "strategy": "B", "score": 95.0, "current_price": 1000, "stop_loss": 930, "target_price": 1150, "risk_reward_ratio": 2.1, "avg_turnover_25d": 300_000_000, "ma25_bias_pct": 20.0},
+    ]
+    b_plans = [compute_position_plan(o) for o in b_opps]
+    pf_b = summarize_portfolio(b_opps, b_plans)
+    assert "BHOT" not in pf_b["selected"]
+    assert pf_b["selected"] == ["B1", "B2"]
+
+
+def test_main_slot_quality_floor_rest_is_cash():
+    from tools.note_generator import compute_position_plan, summarize_portfolio
+
+    strong = {"ticker": "657A", "name": "HiJoJo", "strategy": "C", "score": 88.0, "current_price": 659, "stop_loss": 610, "target_price": 738, "risk_reward_ratio": 1.6, "avg_turnover_25d": 1_210_000_000}
+    weak = {"ticker": "4465", "name": "ニイタカ", "strategy": "A", "score": 55.0, "current_price": 2602, "stop_loss": 2432, "target_price": 2817, "risk_reward_ratio": 1.26, "avg_turnover_25d": 50_000_000}
+    opps = [strong, weak]
+    plans = [compute_position_plan(o) for o in opps]
+    pf = summarize_portfolio(opps, plans)
+    assert pf["selected"] == ["657A"]
+    assert pf["cash_reserve"] == 1_000_000 - plans[0]["cost"]
+
+
+def test_evaluate_scenario_pnl_half_target_breakeven_stop():
+    sample_stock = {
+        "ticker": "4194",
+        "name": "ビジョナル",
+        "strategy": "A",
+        "entry_price": 9981.0,
+        "half_target_price": 10486.0,
+        "target_price": 10900.0,
+        "stop_loss": 9367.0,
+        "shares": 32,
+        "earnings_date": "2026-12-20",
+        "odd_lot": True,
+    }
+    daily_df = pd.DataFrame([
+        {"Date": "2026-12-07", "Open": 9980, "High": 10150, "Low": 9854, "Close": 10100, "Volume": 100000},
+        {"Date": "2026-12-10", "Open": 10200, "High": 10535, "Low": 10150, "Close": 10535, "Volume": 150000},
+        {"Date": "2026-12-11", "Open": 10200, "High": 10220, "Low": 9900, "Close": 9950, "Volume": 120000},
+    ]).set_index("Date")
+    pnl_res = evaluate_scenario_pnl(sample_stock, daily_df)
+    assert pnl_res["half_taken"] is True
+    assert pnl_res["half_exit_date"] == "2026-12-10"
+    assert pnl_res["breakeven_stopped"] is True
+    assert pnl_res["stop_loss_hit"] is False
+    assert pnl_res["pnl_amount"] == (16 * (10486.0 - 9981.0))
+
+
 if __name__ == "__main__":
     import inspect
     fns = [f for n, f in sorted(globals().items()) if n.startswith("test_") and inspect.isfunction(f)]

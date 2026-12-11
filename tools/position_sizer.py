@@ -128,12 +128,15 @@ def calculate_position(
     unit_shares: int = 100,
     strategy: str = "A",
     gap_risk_cap_pct: float = 3.0,
+    odd_lot_risk_pct: float = 1.4,
 ) -> PositionResult:
     """
     ポジションサイズを計算する。
     戦略B（決算またぎ）の場合は通常の逆指値幅（2%ルール）に加え、
     東証制限値幅（ストップ安1回分の窓開け）を被弾しても総資産の `gap_risk_cap_pct`（デフォルト3.0%）
     以内に収まるよう株数上限を強制キャップし、ギャップダウン一撃退場を防止する。
+    また、100株単元未満（単元未満株・S株）となる場合は急落日の大引け成り約定スリッページを
+    見越し、許容リスク上限を `odd_lot_risk_pct`（デフォルト1.4%）へ自動圧縮する。
     """
     # 1. 最大損失額（通常逆指値ベース）
     max_loss = total_capital * (risk_per_trade_pct / 100)
@@ -155,7 +158,11 @@ def calculate_position(
             exact_shares = max_gap_shares
             gap_capped = True
 
-    odd_lot_shares = max(1, int(exact_shares))
+    if unit_shares > 1 and stop_loss_width > 0:
+        odd_cap_shares = (total_capital * (odd_lot_risk_pct / 100.0)) / stop_loss_width
+        odd_lot_shares = max(1, int(min(exact_shares, odd_cap_shares)))
+    else:
+        odd_lot_shares = max(1, int(exact_shares))
     odd_lot_risk = round(odd_lot_shares * stop_loss_width, 1)
 
     # 単元株に丸める

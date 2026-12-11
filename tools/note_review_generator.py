@@ -263,9 +263,10 @@ def fetch_benchmark_summary(
 
 
 def evaluate_scenario_pnl(stock: Dict[str, Any], daily_df: pd.DataFrame) -> Dict[str, Any]:
-    """1銘柄の実績値動きに基づく時系列精密損益シミュレーション。"""
+    """1銘柄の実績値動きに基づく時系列精密損益シミュレーション（「半値利確＋建値ストップ」標準対応）。"""
     entry_p = float(stock["entry_price"])
     target_p = float(stock["target_price"])
+    half_p = float(stock.get("half_target_price") or 0.0)
     stop_p = float(stock["stop_loss"])
     shares = int(stock["shares"])
     strat = str(stock["strategy"])
@@ -275,6 +276,9 @@ def evaluate_scenario_pnl(stock: Dict[str, Any], daily_df: pd.DataFrame) -> Dict
         return {
             "target_reached": False,
             "stop_loss_hit": False,
+            "half_taken": False,
+            "half_exit_date": "",
+            "breakeven_stopped": False,
             "exit_date": "",
             "exit_price": entry_p,
             "return_pct": 0.0,
@@ -290,6 +294,16 @@ def evaluate_scenario_pnl(stock: Dict[str, Any], daily_df: pd.DataFrame) -> Dict
     min_low = float(daily_df["Low"].min())
     last_date = str(daily_df.index[-1])
 
+    split_enabled = (half_p > entry_p) and (half_p < target_p) and (shares >= 2)
+    half_shares = shares // 2 if split_enabled else 0
+    rem_shares = shares - half_shares
+
+    half_taken = False
+    half_exit_date = ""
+    breakeven_stopped = False
+    full_stop_hit = False
+    target_reached = False
+
     exit_price = entry_p
     exit_date = last_date
     judgment = "中立"
@@ -298,21 +312,50 @@ def evaluate_scenario_pnl(stock: Dict[str, Any], daily_df: pd.DataFrame) -> Dict
 
     for cur_date, row in daily_df.iterrows():
         cur_date_s = str(cur_date)
-        if float(row["High"]) >= target_p:
-            exit_price = target_p
-            exit_date = cur_date_s
-            judgment = "◎ 目標達成利確"
-            exit_reason = f"高値 {int(round(float(row['High']))):,}円で目標到達"
-            settled = True
-            break
+        bar_high = float(row["High"])
+        bar_low = float(row["Low"])
 
-        if float(row["Low"]) <= stop_p:
-            exit_price = stop_p
-            exit_date = cur_date_s
-            judgment = "× 損切りライン到達"
-            exit_reason = f"安値 {int(round(float(row['Low']))):,}円で損切り執行"
-            settled = True
-            break
+        if not half_taken:
+            if bar_high >= target_p:
+                exit_price = target_p
+                exit_date = cur_date_s
+                target_reached = True
+                judgment = "◎ 目標達成利確"
+                exit_reason = f"高値 {int(round(bar_high)):,}円で目標到達"
+                settled = True
+                break
+
+            if bar_low <= stop_p:
+                exit_price = stop_p
+                exit_date = cur_date_s
+                full_stop_hit = True
+                judgment = "× 損切りライン到達"
+                exit_reason = f"安値 {int(round(bar_low)):,}円で損切り執行"
+                settled = True
+                break
+
+            if split_enabled and bar_high >= half_p:
+                half_taken = True
+                half_exit_date = cur_date_s
+                continue
+        else:
+            if bar_high >= target_p:
+                exit_price = target_p
+                exit_date = cur_date_s
+                target_reached = True
+                judgment = "◎ 半値利確＋最終目標達成"
+                exit_reason = f"{half_exit_date}に半値利確後、{cur_date_s}に最終目標到達"
+                settled = True
+                break
+
+            if bar_low <= entry_p:
+                exit_price = entry_p
+                exit_date = cur_date_s
+                breakeven_stopped = True
+                judgment = "○ 半値利確＋残玉建値撤退"
+                exit_reason = f"{half_exit_date}に半値利確後、{cur_date_s}に残玉を建値({int(round(entry_p)):,}円)撤退"
+                settled = True
+                break
 
     if not settled:
         # 戦略Aは「決算発表日が検証週内に到来する場合のみ」前営業日引けで規律手仕舞いする
@@ -334,20 +377,30 @@ def evaluate_scenario_pnl(stock: Dict[str, Any], daily_df: pd.DataFrame) -> Dict
         if not settled:
             exit_date = last_date
             exit_price = float(daily_df.loc[exit_date, "Close"])
-            if edate and edate <= exit_date:
+            if half_taken:
+                judgment = "○ 半値利確済・残玉保有中"
+                exit_reason = f"{half_exit_date}に半分利確後、残玉は週末終値評価"
+            elif edate and edate <= exit_date:
                 judgment = "○ 決算通過・含み益巡航" if exit_price >= entry_p else "△ 決算通過・含み損保有"
                 exit_reason = f"決算日({edate})通過後、週末終値評価"
             else:
                 judgment = "○ 決算前含み益保有中" if exit_price >= entry_p else "△ 決算前含み損保有中"
                 exit_reason = f"決算日({edate})に向け保有継続中（週末終値評価）"
 
-    pnl_per_share = exit_price - entry_p
-    pnl_amount = round(pnl_per_share * shares, 1)
-    ret_pct = round((pnl_per_share / entry_p) * 100, 2) if entry_p > 0 else 0.0
+    if half_taken:
+        pnl_amount = round(half_shares * (half_p - entry_p) + rem_shares * (exit_price - entry_p), 1)
+    else:
+        pnl_amount = round((exit_price - entry_p) * shares, 1)
+
+    total_cost = entry_p * shares
+    ret_pct = round((pnl_amount / total_cost) * 100, 2) if total_cost > 0 else 0.0
 
     return {
-        "target_reached": max_high >= target_p,
-        "stop_loss_hit": min_low <= stop_p,
+        "target_reached": target_reached,
+        "stop_loss_hit": full_stop_hit,
+        "half_taken": half_taken,
+        "half_exit_date": half_exit_date,
+        "breakeven_stopped": breakeven_stopped,
         "exit_date": exit_date,
         "exit_price": exit_price,
         "return_pct": ret_pct,
@@ -533,11 +586,16 @@ def _fmt_price(val: float) -> str:
 
 def _build_verdict_label(stock: Dict[str, Any], sim: Dict[str, Any], audit: Dict[str, Any]) -> str:
     if sim["target_reached"] and sim["exit_date"]:
-        return f"目標到達（{sim['exit_date']} {_fmt_price(sim['exit_price'])}）"
+        prefix = "半値利確＋最終目標到達" if sim.get("half_taken") else "目標到達"
+        return f"{prefix}（{sim['exit_date']} {_fmt_price(sim['exit_price'])}）"
     if sim["stop_loss_hit"]:
         return f"損切り防衛（{sim['exit_date']} 逆指値 {_fmt_price(sim['exit_price'])}）"
+    if sim.get("breakeven_stopped"):
+        return f"半値利確＋建値撤退（{sim['exit_date']} {_fmt_price(sim['exit_price'])}）"
     if "決算前日ルール" in sim["judgment"]:
         return f"決算前利確・撤退（{sim['exit_date']} 終値 {_fmt_price(sim['exit_price'])}）"
+    if sim.get("half_taken"):
+        return f"半値利確済・残玉保有（{audit['last_date']} {_fmt_price(audit['last_close'])}）"
     if audit["half_target_hit_date"]:
         return f"半値目標到達後・週末保有（{audit['last_date']} {_fmt_price(audit['last_close'])}）"
     state = "含み益継続" if sim["pnl_amount"] > 0 else ("含み損継続" if sim["pnl_amount"] < 0 else "横ばい")
@@ -793,15 +851,20 @@ def generate_review_markdown(
                 notes.append(
                     f"なお単元未満株（{st['shares']}株）はザラ場逆指値不可のため、当日大引け（{_fmt_price(au['odd_lot_close_price'])}）決済では {_fmt_yen(au['odd_lot_close_pnl'])} となります。"
                 )
+        elif sim.get("breakeven_stopped"):
+            notes.append(
+                f"{sim['half_exit_date']}に半値目標（{_fmt_price(au['half_target'])}）で半分利確したあと建値ストップを引き上げ、{sim['exit_date']}に残玉を建値（{_fmt_price(st['entry_price'])}）で無傷撤退しました。"
+            )
         elif sim["target_reached"]:
             notes.append(f"{sim['exit_date']}に上値を伸ばし、目標株価 {_fmt_price(st['target_price'])} に到達して利益確定となりました。")
         elif "決算前日ルール" in sim["judgment"]:
             notes.append(
                 f"戦略Aの『決算持ち越し禁止ルール』に基づき、決算日（{st['earnings_date']}）直前の {sim['exit_date']} 大引けで手仕舞いました。"
             )
-        elif au["half_target_hit_date"]:
+        elif sim.get("half_taken") or au["half_target_hit_date"]:
+            hit_d = sim.get("half_exit_date") or au["half_target_hit_date"]
             notes.append(
-                f"{au['half_target_hit_date']}に半値目標（{_fmt_price(au['half_target'])}）を上抜けており、半分利確＋建値ストップが機能する形でした。"
+                f"{hit_d}に半値目標（{_fmt_price(au['half_target'])}）で半分を利益確定し、残玉を週末終値（{_fmt_price(au['last_close'])}）で評価した合算損益です。"
             )
         else:
             notes.append(f"期間中に損切りライン（{_fmt_price(st['stop_loss'])}）には触れず、週末終値ベースで評価継続となっています。")

@@ -259,6 +259,9 @@ def evaluate_strategy_b(data: Dict[str, Any], days_until: int, business_days_unt
         tech_score = min(25.0, tech_score + 5.0)
     if bias25 < -2.0:
         tech_score -= 18.0  # 25日線割れの弱い銘柄は決算またぎ厳禁
+    elif bias25 > 15.0:
+        tech_score -= 40.0  # 25日線乖離+15%超の過熱銘柄は材料出尽くし・S安リスク大のため排除
+        breakdown["overheated_penalty"] = -40.0
     score += tech_score
     breakdown["technical"] = tech_score
 
@@ -645,9 +648,9 @@ def evaluate_stock_for_earnings_trade(
             return None
         best_eval = eval_c
     else:
-        # 決算前の銘柄は、日数とファンダメンタルズに応じてAまたはBを優先（業績軟調株のB選出を禁止）
+        # 決算前の銘柄は、日数とファンダメンタルズに応じてAまたはBを優先（業績軟調株および25MA過熱+15%超のB選出を禁止）
         candidates = [(eval_a["score"], eval_a)]
-        if rev_stars >= 3 and current_price >= ma25 * 0.99:
+        if rev_stars >= 3 and current_price >= ma25 * 0.99 and bias25 <= 15.0:
             candidates.append((eval_b["score"], eval_b))
         if business_days is not None and business_days <= 1:
             candidates.append((eval_c["score"], eval_c))

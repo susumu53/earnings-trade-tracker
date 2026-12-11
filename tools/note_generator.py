@@ -84,7 +84,14 @@ def format_currency(val: Any) -> str:
 
 PORTFOLIO_CAPITAL = 1_000_000
 RISK_PER_TRADE_PCT = 2.0
+ODD_LOT_RISK_PER_TRADE_PCT = 1.4  # 単元未満株（S株）の引け成りスリッページ用バッファー
 MAX_TOTAL_RISK_PCT = 6.0  # 同時保有ポジションの合計リスク上限（元本比）
+FULL_UNIT_PRIORITY_BONUS = 5.0  # ザラ場逆指値が使える通常単元株（・1口銘柄）への優先度加点
+MAX_STRATEGY_B_SLOTS = 2  # 決算またぎ（戦略B）の同時保有上限
+MAX_STRATEGY_B_MA25_BIAS_PCT = 15.0  # 戦略Bで25MA乖離+15%超の過熱銘柄を除外
+MIN_MAIN_SCORE = 70.0  # メイン推奨枠の最低スコア基準（「休むも相場」品質ライン）
+MIN_MAIN_TURNOVER_YEN = 100_000_000  # メイン推奨枠の最低売買代金（1億円/日）
+MIN_MAIN_RR = 1.5  # メイン推奨枠の最低リスクリワード比
 
 
 def _safe_num(val: Any) -> float:
@@ -122,6 +129,7 @@ def compute_position_plan(o: Dict[str, Any], capital: float = PORTFOLIO_CAPITAL,
         unit_shares=unit_shares,
         strategy=strat_id,
         gap_risk_cap_pct=3.0,
+        odd_lot_risk_pct=ODD_LOT_RISK_PER_TRADE_PCT,
     )
     if unit_shares == 1:
         # J-REIT等は1口単位の通常取引であり単元未満株（S株）には該当しない
@@ -168,31 +176,52 @@ def summarize_portfolio(opps: List[Dict[str, Any]], plans: List[Dict[str, Any]],
                         max_total_risk_pct: float = MAX_TOTAL_RISK_PCT) -> Dict[str, Any]:
     """
     推奨銘柄を全て同時保有した場合の合計代金・合計リスクを検査し、
-    スコア上位から「元本以内 かつ 合計リスク上限以内」に収まる同時保有枠を選定する。
+    品質基準・戦略B上限・通常単元優先を満たす候補から「元本以内 かつ 合計リスク上限以内」の同時保有枠を選定する。
     """
     max_total_risk = capital * max_total_risk_pct / 100
     total_cost = sum(p["cost"] for p in plans)
     total_risk = sum(p["risk"] for p in plans)
 
-    ranked = sorted(zip(opps, plans), key=lambda x: -_safe_num(x[0].get("score")))
+    # 通常単元（ザラ場逆指値可能）を優先してランク付け
+    ranked = sorted(
+        zip(opps, plans),
+        key=lambda x: -(_safe_num(x[0].get("score")) + (FULL_UNIT_PRIORITY_BONUS if not x[1].get("odd_lot") else 0.0)),
+    )
     selected: List[str] = []
     sel_cost = 0
     sel_risk = 0
+    strat_b_count = 0
     for o, p in ranked:
-        # 戦略A（決算前モメンタム）で減益警戒（★1）の銘柄は、先回り買いの根拠が薄いため推奨枠から除外
-        strat_id = o.get("strategy") or ""
-        strat_name = str(o.get("strategy_name", ""))
-        is_strat_a = (strat_id == "A") or ("戦略A" in strat_name)
+        strat_id = _get_strategy_id(o)
         rev_stars = o.get("revision_stars", 3)
         rev_prob = str(o.get("revision_probability", ""))
-        if is_strat_a and (rev_stars <= 1 or "★ 警戒" in rev_prob):
+        if strat_id == "A" and (rev_stars <= 1 or "★ 警戒" in rev_prob):
             continue
+
+        # 「休むも相場」品質ハードル（メイン推奨枠の最低条件）
+        if _safe_num(o.get("score")) < MIN_MAIN_SCORE:
+            continue
+        if o.get("avg_turnover_25d") is not None and _safe_num(o.get("avg_turnover_25d")) < MIN_MAIN_TURNOVER_YEN:
+            continue
+        if o.get("risk_reward_ratio") is not None and _safe_num(o.get("risk_reward_ratio")) < MIN_MAIN_RR:
+            continue
+
+        # 戦略B（決算またぎ）の過熱銘柄排除＆同時保有上限（最大2銘柄）
+        if strat_id == "B":
+            bias25 = o.get("ma25_bias_pct")
+            if bias25 is not None and _safe_num(bias25) > MAX_STRATEGY_B_MA25_BIAS_PCT:
+                continue
+            if strat_b_count >= MAX_STRATEGY_B_SLOTS:
+                continue
 
         if sel_cost + p["cost"] <= capital and sel_risk + p["risk"] <= max_total_risk:
             selected.append(str(o.get("ticker")))
             sel_cost += p["cost"]
             sel_risk += p["risk"]
+            if strat_id == "B":
+                strat_b_count += 1
 
+    cash_reserve = max(0, int(round(capital - sel_cost)))
     return {
         "capital": capital,
         "max_total_risk": max_total_risk,
@@ -203,6 +232,7 @@ def summarize_portfolio(opps: List[Dict[str, Any]], plans: List[Dict[str, Any]],
         "selected": selected,
         "selected_cost": sel_cost,
         "selected_risk": sel_risk,
+        "cash_reserve": cash_reserve,
     }
 
 def _extract_progress_deviation(o: Dict[str, Any]) -> Optional[float]:
@@ -361,16 +391,23 @@ def _describe_portfolio_guide(
     if pf["selected"]:
         name_map = {str(o["ticker"]): o["name"] for o in sorted_opps}
         sel_names = "、".join(f"[{t}] {name_map.get(t, '')}".strip() for t in pf["selected"])
+        cash_reserve = pf.get("cash_reserve", max(0, int(round(pf["capital"] - pf["selected_cost"]))))
+        cash_note = (
+            f"無理に100万円を使い切らず、残り **{cash_reserve:,} 円** は現金温存（休むも相場）としてリスク余力を確保します。"
+            if cash_reserve > 0
+            else ""
+        )
         lines.append(
-            f"そこで、まずは総合スコア上位かつ元本・リスク上限（合計6%以内）に美しく収まる "
-            f"**{sel_names}** の **{len(pf['selected'])} 銘柄を今週の「メイン同時保有枠」** に据えるのが現実的です。"
+            f"そこで、メイン枠の品質ハードル（スコア{int(MIN_MAIN_SCORE)}点以上・売買代金1億円以上・RR比{MIN_MAIN_RR}以上・戦略B最大{MAX_STRATEGY_B_SLOTS}枠）を満たし、"
+            f"元本・リスク上限（合計6%以内）に美しく収まる **{sel_names}** の **{len(pf['selected'])} 銘柄を今週の「メイン同時保有枠」** に据えるのが現実的です。"
             f"この組み合わせであれば、投資資金は合計 **{pf['selected_cost']:,} 円** に収まり、万が一{len(pf['selected'])}銘柄すべてが損切りにかかっても"
-            f"最大損失は **{pf['selected_risk']:,} 円（元本比 {selected_risk_pct:.1f}%）** で食い止められます。"
-            "残りの銘柄は、メイン枠を手仕舞って資金とリスク枠が空いたタイミングで順次入れ替える「控え候補」として監視してください。"
+            f"最大損失は **{pf['selected_risk']:,} 円（元本比 {selected_risk_pct:.1f}%）** で食い止められます。{cash_note}"
+            "基準外や枠外の銘柄は、無理に追いかけず「控え候補」として監視してください。"
         )
     else:
         lines.append(
-            "今週は元本およびリスク上限の観点から同時保有の推奨枠に該当する銘柄がありません。キャッシュ温存を優先しましょう。"
+            f"今週はメイン推奨枠の品質ハードル（スコア{int(MIN_MAIN_SCORE)}点以上・売買代金1億円以上・RR比{MIN_MAIN_RR}以上）と資金・リスク上限を同時に満たす銘柄がありません。"
+            "今週は100%キャッシュ温存（休むも相場）を優先しましょう。"
         )
     lines.append("")
 
@@ -631,6 +668,7 @@ def _build_stock_narrative(
     elif plan["odd_lot"]:
         sizing_story = (
             f"100万円元本・2%損失ルールで逆算すると、100株単位では最大リスクが超過するため、"
+            f"急落日の大引け成り約定スリッページに備えて許容損失を{ODD_LOT_RISK_PER_TRADE_PCT:.1f}%（約1.4万円以内）へ自動圧縮した "
             f"**{plan['shares']:,} 株の単元未満株（ミニ株）**（買付代金 約{plan['cost']:,}円 / 通常損切りリスク {plan['risk']:,}円）での調整を推奨します。{gap_cap_note}"
         )
     else:
