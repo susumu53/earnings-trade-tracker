@@ -161,11 +161,13 @@ def audit_realistic_execution(stock: Dict[str, Any], week_df: pd.DataFrame) -> D
     odd_lot_close_pnl = None
     odd_lot_close_price = None
     odd_lot_close_date = None
+    stop_day_low = None
     for idx_dt, row in week_df.iterrows():
         if float(row["Low"]) <= stop_price:
             odd_lot_close_date = str(idx_dt)
             odd_lot_close_price = float(row["Close"])
             odd_lot_close_pnl = int(round((odd_lot_close_price - entry_price) * shares))
+            stop_day_low = float(row["Low"])
             break
 
     # 週間終値ベース（ホールドし続けた場合の比較用）
@@ -197,6 +199,7 @@ def audit_realistic_execution(stock: Dict[str, Any], week_df: pd.DataFrame) -> D
         "odd_lot_close_date": odd_lot_close_date,
         "odd_lot_close_price": odd_lot_close_price,
         "odd_lot_close_pnl": odd_lot_close_pnl,
+        "stop_day_low": stop_day_low,
         "last_date": last_date,
         "last_close": last_close,
         "hold_pnl": hold_pnl,
@@ -326,7 +329,7 @@ def main() -> None:
         ),
         "4422": (
             f"25日移動平均線乖離率がプラス29.1%と過熱した状態でのピックアップでしたが、"
-            f"週初12/07（月）の安値{r4422['audit']['week_low']:,.0f}円で早々に逆指値628円が発動し{fmt_yen(r4422['effective_pnl'])}で撤退。"
+            f"週初12/07（月）の安値{r4422['audit']['stop_day_low']:,.0f}円で早々に逆指値628円が発動し{fmt_yen(r4422['effective_pnl'])}で撤退。"
             f"その後12/10（木）の決算発表を経て、12/11（金）にはストップ安水準の{r4422['audit']['last_close']:,.0f}円（寄らず張り付き）まで急落しており、"
             f"機械的な損切りによって{r4422['avoided_loss']:,}円分の追加損失を完全に回避できました。"
         ),
@@ -338,14 +341,14 @@ def main() -> None:
         "3854": (
             f"12/07（月）の決算発表翌日の12/08（火）には一時{r3854['audit']['week_high']:,.0f}円まで買われましたが、"
             f"半値利確ライン（2,372円）には届かずに失速。金曜日の全面安で瞬間的に安値{r3854['audit']['week_low']:,.0f}円を付け、"
-            f"逆指値2,189円で終了しました（終値は2,194円まで戻しており、S株引け成り実行なら{fmt_yen(r3854['audit']['odd_lot_close_pnl'])}でした）。"
+            f"逆指値2,189円で終了しました（終値は{r3854['audit']['last_close']:,.0f}円まで戻しており、S株引け成り実行なら{fmt_yen(r3854['audit']['odd_lot_close_pnl'])}でした）。"
         ),
         "5592": (
             f"週を通して2,068円〜2,135円の狭いレンジで推移し、損切りライン（2,024円）に一切触れずに週末を通過しました。"
             f"金曜日終値でも{fmt_pct(r5592['effective_ret'])}と市場全体の下落（TOPIX {fmt_pct(topix['chg_pct'])}）より軽微な調整にとどまっています。"
         ),
         "9556": (
-            f"決算発表（12/11）に向けた前哨戦の想定でしたが、12/08（火）に安値{r9556['audit']['week_low']:,.0f}円まで押されて"
+            f"決算発表（12/11）に向けた前哨戦の想定でしたが、12/08（火）に安値{r9556['audit']['stop_day_low']:,.0f}円まで押されて"
             f"逆指値1,680円（{fmt_yen(r9556['effective_pnl'])}）で早期撤退。"
             f"結果として12/11の{r9556['audit']['last_close']:,.0f}円（もし持ち続けていれば{fmt_yen(r9556['audit']['hold_pnl'])}）という急落を前に、"
             f"{r9556['avoided_loss']:,}円の資金防衛に成功した好例です。"
@@ -491,7 +494,7 @@ def main() -> None:
     lines.append("### 1. 暴落回避のMVP：4422 ＶＡＬＵＥＮＥＸと9556 ＩＮＴＬＯＯＰ、そして3657 ポールトゥウィンHD")
     lines.append(
         f"今週の最大の収穫は、機械的な損切りと決算前手仕舞いによる下値防衛が機能したことです。"
-        f"過熱感の高かった[4422] ＶＡＬＵＥＮＥＸは12/07の安値{r4422['audit']['week_low']:,.0f}円で早々に撤退し、"
+        f"過熱感の高かった[4422] ＶＡＬＵＥＮＥＸは12/07の安値{r4422['audit']['stop_day_low']:,.0f}円で早々に撤退し、"
         f"決算翌日12/11のストップ安（{r4422['audit']['last_close']:,.0f}円）を回避（**+{r4422['avoided_loss']:,}円の防衛**）。"
         f"[9556] ＩＮＴＬＯＯＰも12/08の逆指値ヒットにより12/11決算日の急落（{r9556['audit']['last_close']:,.0f}円）を回避（**+{r9556['avoided_loss']:,}円の防衛**）。"
         f"さらに[3657] ポールトゥウィンHDは戦略Aルールに沿って12/10引けで利確し、翌日の決算下げを避けて**+{r3657['avoided_loss']:,}円分の優位性**を確保しました。"
