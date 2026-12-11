@@ -47,6 +47,28 @@ class PositionResult:
     limit_down_risk: float = 0.0
 
 
+def is_j_reit_or_infra(
+    ticker: str = "",
+    name: str = "",
+    market: str = "",
+    sector: str = "",
+) -> bool:
+    """J-REIT（不動産投資法人）またはインフラファンド（1口売買単位）かを判定する。"""
+    combined = f"{name} {market}".lower()
+    keywords = ("投資法人", "リート", "reit", "インフラファンド")
+    return any(kw in combined for kw in keywords)
+
+
+def infer_unit_shares(
+    ticker: str = "",
+    name: str = "",
+    market: str = "",
+    sector: str = "",
+) -> int:
+    """東証の売買単位を推定する（J-REIT・インフラファンドは1口、それ以外は100株）。"""
+    return 1 if is_j_reit_or_infra(ticker=ticker, name=name, market=market, sector=sector) else 100
+
+
 def get_tse_price_limit(price: float) -> float:
     """東証の基準値段に対する1日の制限値幅（ストップ安幅・円）を返す"""
     if price < 100:
@@ -77,7 +99,23 @@ def get_tse_price_limit(price: float) -> float:
         return 4000.0
     if price < 30000:
         return 5000.0
-    return 7000.0
+    if price < 50000:
+        return 7000.0
+    if price < 70000:
+        return 10000.0
+    if price < 100000:
+        return 15000.0
+    if price < 150000:
+        return 30000.0
+    if price < 200000:
+        return 40000.0
+    if price < 300000:
+        return 50000.0
+    if price < 500000:
+        return 70000.0
+    if price < 700000:
+        return 100000.0
+    return 150000.0
 
 
 def calculate_position(

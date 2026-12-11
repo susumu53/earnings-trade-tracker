@@ -38,6 +38,7 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 from tools.market_data import normalize_ticker
+from tools.position_sizer import infer_unit_shares, is_j_reit_or_infra
 
 
 def parse_previous_note_report(file_path: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
@@ -90,7 +91,7 @@ def parse_previous_note_report(file_path: str) -> Tuple[List[Dict[str, Any]], Di
         stop_m = re.search(r"損切りライン\*+:\s*\*+(?P<stop>[0-9,]+)\s*円", sec_text)
         stop = float(stop_m.group("stop").replace(",", "")) if stop_m else cur_price * 0.95
 
-        shares_m = re.search(r"推奨買付株数\*+:\s*\*+(?P<shares>[0-9,]+)\s*株", sec_text)
+        shares_m = re.search(r"推奨買付(?:株数|口数)\*+:\s*\*+(?P<shares>[0-9,]+)\s*(?:株|口)", sec_text)
         shares = int(shares_m.group("shares").replace(",", "")) if shares_m else 100
 
         half_m = re.search(r"途中の\s*\*+(?P<half>[0-9,]+)\s*円", sec_text)
@@ -99,7 +100,9 @@ def parse_previous_note_report(file_path: str) -> Tuple[List[Dict[str, Any]], Di
         score_m = re.search(r"総合スコア\*+:\s*\*+(?P<score>[0-9.]+)\s*点", sec_text)
         score = float(score_m.group("score")) if score_m else 0.0
 
-        odd_lot = ("単元未満株" in sec_text) or ("ミニ株" in sec_text)
+        is_reit = is_j_reit_or_infra(ticker=ticker, name=name)
+        unit_shares = 1 if is_reit else 100
+        odd_lot = (("単元未満株" in sec_text) or ("ミニ株" in sec_text)) and not is_reit
 
         strat_id = "A"
         if "またぎ" in strategy_str or "戦略B" in strategy_str:
@@ -120,6 +123,7 @@ def parse_previous_note_report(file_path: str) -> Tuple[List[Dict[str, Any]], Di
                 "half_target_price": half_target,
                 "stop_loss": stop,
                 "shares": shares,
+                "unit_shares": unit_shares,
                 "earnings_date": edate,
                 "odd_lot": odd_lot,
                 "score": score,
@@ -366,7 +370,8 @@ def audit_realistic_execution(stock: Dict[str, Any], daily_df: pd.DataFrame, sim
     half_target = float(stock.get("half_target_price") or 0.0)
     stop_price = float(stock["stop_loss"])
     shares = int(stock["shares"])
-    is_odd = bool(stock.get("odd_lot", shares % 100 != 0))
+    unit_shares = int(stock.get("unit_shares") or infer_unit_shares(ticker=str(stock.get("ticker", "")), name=str(stock.get("name", ""))))
+    is_odd = bool(stock.get("odd_lot", (shares % unit_shares) != 0)) and unit_shares > 1
 
     if daily_df.empty:
         return {
@@ -683,9 +688,11 @@ def generate_review_markdown(
             st = r["stock"]
             au = r["audit"]
             sim = r["sim"]
-            odd_tag = "単元未満" if st["odd_lot"] else "単元株"
+            u_shares = int(st.get("unit_shares") or infer_unit_shares(ticker=st["ticker"], name=st["name"]))
+            u_lbl = "口" if u_shares == 1 else "株"
+            odd_tag = "1口単位・通常" if u_shares == 1 else ("単元未満" if st["odd_lot"] else "単元株")
             score_tag = f" ／ スコア {st['score']:.1f}pt" if st.get("score") else ""
-            lines.append(f"・**[{st['ticker']}] {st['name']}**（{st['strategy_name']}{score_tag} ／ {st['shares']}株・{odd_tag}）")
+            lines.append(f"・**[{st['ticker']}] {st['name']}**（{st['strategy_name']}{score_tag} ／ {st['shares']}{u_lbl}・{odd_tag}）")
             lines.append(
                 f"　基準 {_fmt_price(st['entry_price'])} → 結果：**{r['verdict_label']}** ／ "
                 f"週間高安 {_fmt_price(au['week_high'])}〜{_fmt_price(au['week_low'])} ／ "

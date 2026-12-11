@@ -146,6 +146,28 @@ def test_audit_realistic_execution_stop_day_low_and_odd_lot():
     assert audit["realistic_pnl"] == (3880 - 4210) * 63
 
 
+def test_j_reit_unit_shares_and_position_plan():
+    from tools.position_sizer import infer_unit_shares
+    from tools.note_generator import compute_position_plan
+
+    assert infer_unit_shares("8956", "ＮＴＴ都市開発リート投資法人（ＮＴＴ都市Ｒ）") == 1
+    assert infer_unit_shares("657A", "ＨｉＪｏＪｏ　Ｐａｒｔｎｅｒｓ") == 100
+
+    plan = compute_position_plan({
+        "ticker": "8956",
+        "name": "ＮＴＴ都市開発リート投資法人（ＮＴＴ都市Ｒ）",
+        "sector": "不動産",
+        "strategy": "A",
+        "current_price": 117500,
+        "stop_loss": 113486,
+        "target_price": 123962,
+    })
+    assert plan["shares"] == 4
+    assert plan["unit_shares"] == 1
+    assert plan["unit_label"] == "口"
+    assert plan["odd_lot"] is False
+
+
 if __name__ == "__main__":
     import inspect
     fns = [f for n, f in sorted(globals().items()) if n.startswith("test_") and inspect.isfunction(f)]

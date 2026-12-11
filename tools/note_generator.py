@@ -97,24 +97,46 @@ def _safe_num(val: Any) -> float:
 
 def compute_position_plan(o: Dict[str, Any], capital: float = PORTFOLIO_CAPITAL,
                           risk_pct: float = RISK_PER_TRADE_PCT) -> Dict[str, Any]:
-    """1銘柄の推奨株数・買付代金・最大損失額を算出（2%損失ルール＋戦略Bは東証S安3%上限、単元超過時はミニ株）"""
-    from tools.position_sizer import calculate_position
+    """1銘柄の推奨株数（またはJ-REIT口数）・買付代金・最大損失額を算出（2%損失ルール＋戦略Bは東証S安3%上限）"""
+    from tools.position_sizer import calculate_position, infer_unit_shares
 
     c_p = _safe_num(o.get("current_price"))
     s_p = _safe_num(o.get("stop_loss"))
     t_p = _safe_num(o.get("target_price"))
     entry = c_p if c_p > 0 else 1000
     strat_id = _get_strategy_id(o)
+    unit_shares = infer_unit_shares(
+        ticker=str(o.get("ticker", "")),
+        name=str(o.get("name", "")),
+        market=str(o.get("market", "")),
+        sector=str(o.get("sector", "")),
+    )
+    unit_label = "口" if unit_shares == 1 else "株"
+
     pos = calculate_position(
         total_capital=capital,
         risk_per_trade_pct=risk_pct,
         entry_price=entry,
         stop_loss_price=s_p if s_p > 0 else entry * 0.95,
         target_price=t_p if t_p > 0 else entry * 1.1,
-        unit_shares=100,
+        unit_shares=unit_shares,
         strategy=strat_id,
         gap_risk_cap_pct=3.0,
     )
+    if unit_shares == 1:
+        # J-REIT等は1口単位の通常取引であり単元未満株（S株）には該当しない
+        shares = max(1, int(pos.shares))
+        return {
+            "shares": shares,
+            "cost": int(round(entry * shares)),
+            "risk": int(round(pos.actual_risk)),
+            "odd_lot": False,
+            "unit_shares": unit_shares,
+            "unit_label": unit_label,
+            "unit_risk": int(round(pos.actual_risk)),
+            "gap_capped": bool(pos.gap_capped),
+            "limit_down_risk": int(round(pos.limit_down_risk)),
+        }
     if pos.risk_exceeded:
         shares = pos.odd_lot_shares
         return {
@@ -122,6 +144,8 @@ def compute_position_plan(o: Dict[str, Any], capital: float = PORTFOLIO_CAPITAL,
             "cost": int(round(entry * shares)),
             "risk": int(round(pos.odd_lot_risk)),
             "odd_lot": True,
+            "unit_shares": unit_shares,
+            "unit_label": unit_label,
             "unit_risk": int(round(pos.actual_risk)),
             "gap_capped": bool(pos.gap_capped),
             "limit_down_risk": int(round(pos.limit_down_risk)),
@@ -131,6 +155,8 @@ def compute_position_plan(o: Dict[str, Any], capital: float = PORTFOLIO_CAPITAL,
         "cost": int(round(pos.position_size)),
         "risk": int(round(pos.actual_risk)),
         "odd_lot": False,
+        "unit_shares": unit_shares,
+        "unit_label": unit_label,
         "unit_risk": int(round(pos.actual_risk)),
         "gap_capped": bool(pos.gap_capped),
         "limit_down_risk": int(round(pos.limit_down_risk)),
@@ -595,7 +621,14 @@ def _build_stock_narrative(
         if plan.get("gap_capped")
         else ""
     )
-    if plan["odd_lot"]:
+    unit_shares = int(plan.get("unit_shares", 100))
+    unit_label = str(plan.get("unit_label") or ("口" if unit_shares == 1 else "株"))
+    if unit_shares == 1:
+        sizing_story = (
+            f"100万円元本の2%損失ルールに当てはめると、**{plan['shares']:,} 口**（買付代金 約{plan['cost']:,}円 / 資金比率 {round(plan['cost'] / 10000, 1)}% / "
+            f"最大許容リスク {plan['risk']:,}円）が適正サイズとなり、J-REITは1口単位の通常取引（ザラ場逆指値対応）でそのまま発注できます。{gap_cap_note}"
+        )
+    elif plan["odd_lot"]:
         sizing_story = (
             f"100万円元本・2%損失ルールで逆算すると、100株単位では最大リスクが超過するため、"
             f"**{plan['shares']:,} 株の単元未満株（ミニ株）**（買付代金 約{plan['cost']:,}円 / 通常損切りリスク {plan['risk']:,}円）での調整を推奨します。{gap_cap_note}"
@@ -617,16 +650,21 @@ def _build_stock_narrative(
     lines.append("")
 
     # --- 事後検証スクリプト (tools/note_review_generator.py) 互換の4行トレード設計メモ ---
-    odd_lot_prefix = "単元未満株・ミニ株推奨・" if plan["odd_lot"] else ""
     lines.append(f"> **📌 [{t}] {name} トレード設計メモ**")
     lines.append(f"> - **決算発表予定日**: **{edate}**（{days_memo_str}） / **総合スコア**: **{score} 点**（{rank}）")
     lines.append(
         f"> - **現在株価**: {format_currency(cur_price)} ➔ **目標利確株価**: **{target_str}**（想定 **+{exp_ret}%**） / "
         f"**損切りライン**: **{stop_str}**（{loss_pct_str}・RR比 **1:{rr}**）"
     )
-    lines.append(
-        f"> - **推奨買付株数**: **{plan['shares']:,} 株**（{odd_lot_prefix}約 {plan['cost']:,} 円 / 最大許容リスク **{plan['risk']:,} 円**）"
-    )
+    if unit_shares == 1:
+        lines.append(
+            f"> - **推奨買付口数**: **{plan['shares']:,} {unit_label}**（1口単位・通常取引・約 {plan['cost']:,} 円 / 最大許容リスク **{plan['risk']:,} 円**）"
+        )
+    else:
+        odd_lot_prefix = "単元未満株・ミニ株推奨・" if plan["odd_lot"] else ""
+        lines.append(
+            f"> - **推奨買付株数**: **{plan['shares']:,} {unit_label}**（{odd_lot_prefix}約 {plan['cost']:,} 円 / 最大許容リスク **{plan['risk']:,} 円**）"
+        )
     lines.append(f"> - **ポートフォリオ位置付け**: {slot_memo}")
     lines.append("")
     lines.append("---")
