@@ -1,24 +1,28 @@
 # -*- coding: utf-8 -*-
-"""
-決算トレード・サイクル予測検証システム
-note事後検証＆戦略監査レポート 自動生成エンジン (note_review_generator.py)
+"""決算トレード・サイクル予測検証システム
+note事後検証＆戦略監査レポート 統合自動生成エンジン (note_review_generator.py)
 
-前週に配信した「週刊・決算注目銘柄レポート」の銘柄を対象に、
-東証の実際の日足推移（yfinance照合）と照合して、
+前週に配信した『週刊・決算注目銘柄レポート』(reports/note/note_決算注目銘柄_YYYYMMDD.md) を対象に、
+東証の実際の日足推移（yfinance照合）とベンチマーク（^N225 / 1306.T）を照合し、
 1. 予測 vs 実勢パフォーマンスの客観的検証
-2. 推奨ポートフォリオ（推奨枠）および全銘柄の精密損益計算
-3. 「決算持ち越し禁止ルール」＆「2%損失ルール」の防御効果検証
-4. 戦略A不発から戦略C（決算後好決算飛び乗り）への監視引き継ぎ判定
-をまとめた事後検証note記事を自動生成します。
+2. 推奨ポートフォリオ（推奨枠）および全候補の精密損益計算
+3. 単元未満株（S株）引け執行・寄り付きギャップダウン・ストップ安のリアル約定監査
+4. 戦略A決算前手仕舞い＆戦略C（好決算飛び乗り）引き継ぎ診断
+5. 毎回スクリプトを複製せず、note.com向けに最適化されたコラム＋2行カード形式（表なし）を自動生成
 """
 
+from __future__ import annotations
+
+import argparse
+import math
 import os
 import re
-import sys
-import math
 import subprocess
-from datetime import datetime, date, timedelta
-from typing import List, Dict, Any, Optional, Tuple
+import sys
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
 import pandas as pd
 import yfinance as yf
 
@@ -30,14 +34,14 @@ if sys.platform == "win32":
         pass
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.append(BASE_DIR)
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
 
-from tools.calendar_util import is_tse_trading_day, get_tse_business_days_between
-from tools.market_data import normalize_ticker, _load_market_cache
+from tools.market_data import normalize_ticker
 
 
 def parse_previous_note_report(file_path: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """前週のnote記事Markdownから推奨銘柄・設定値・推奨枠を自動抽出"""
+    """前週のnote記事Markdownから推奨銘柄・設定値・推奨枠・補助メタ情報を自動抽出する。"""
     if not os.path.exists(file_path):
         raise FileNotFoundError(f"レポートファイルが見つかりません: {file_path}")
 
@@ -47,18 +51,21 @@ def parse_previous_note_report(file_path: str) -> Tuple[List[Dict[str, Any]], Di
     # レポートメタデータ
     date_m = re.search(r"執筆日\*+:\s*\*+(?P<wdate>\d{4}[/-]\d{2}[/-]\d{2})", content)
     report_date = date_m.group("wdate").replace("/", "-") if date_m else ""
+    if not report_date:
+        fn_m = re.search(r"(\d{4})(\d{2})(\d{2})", os.path.basename(file_path))
+        if fn_m:
+            report_date = f"{fn_m.group(1)}-{fn_m.group(2)}-{fn_m.group(3)}"
 
     # 同時保有推奨枠の銘柄コード抽出
     slot_m = re.search(r"同時保有の推奨枠.*?:\s*\d+\s*銘柄\s*→\s*(?P<slots>[^\n]+)", content)
-    recommended_tickers = []
+    recommended_tickers: List[str] = []
     if slot_m:
         recommended_tickers = re.findall(r"\[([0-9A-Za-z]+)\]", slot_m.group("slots"))
 
-    stocks = []
-    # 各銘柄詳細セクションから抽出: ### 1. 【戦略...】[XXXX] 銘柄名（業種）
+    stocks: List[Dict[str, Any]] = []
     pattern_section = re.compile(
         r"###\s*\d+\.\s*【(?P<strategy>[^】]+)】\[(?P<ticker>[0-9A-Za-z]+)\]\s*(?P<name>[^（\(\n]+)",
-        re.MULTILINE
+        re.MULTILINE,
     )
 
     matches = list(pattern_section.finditer(content))
@@ -71,70 +78,82 @@ def parse_previous_note_report(file_path: str) -> Tuple[List[Dict[str, Any]], Di
         end_pos = matches[i + 1].start() if i + 1 < len(matches) else len(content)
         sec_text = content[start_pos:end_pos]
 
-        # 決算予定日
         edate_m = re.search(r"決算発表予定日\*+:\s*\*+(?P<edate>\d{4}-\d{2}-\d{2})", sec_text)
         edate = edate_m.group("edate") if edate_m else ""
 
-        # 現在株価 (基準株価)
         price_m = re.search(r"現在株価\*+:\s*(?P<price>[0-9,]+)\s*円", sec_text)
         cur_price = float(price_m.group("price").replace(",", "")) if price_m else 0.0
 
-        # 目標利確株価
         target_m = re.search(r"目標利確株価\*+:\s*\*+(?P<target>[0-9,]+)\s*円", sec_text)
         target = float(target_m.group("target").replace(",", "")) if target_m else cur_price * 1.1
 
-        # 損切りライン
         stop_m = re.search(r"損切りライン\*+:\s*\*+(?P<stop>[0-9,]+)\s*円", sec_text)
         stop = float(stop_m.group("stop").replace(",", "")) if stop_m else cur_price * 0.95
 
-        # 推奨買付株数
         shares_m = re.search(r"推奨買付株数\*+:\s*\*+(?P<shares>[0-9,]+)\s*株", sec_text)
         shares = int(shares_m.group("shares").replace(",", "")) if shares_m else 100
 
-        # 単元未満株判定
-        odd_lot = ("単元未満株" in sec_text or "ミニ株" in sec_text)
+        half_m = re.search(r"途中の\s*\*+(?P<half>[0-9,]+)\s*円", sec_text)
+        half_target = float(half_m.group("half").replace(",", "")) if half_m else 0.0
 
-        # 読者・ユーザーの実買付価格カスタマイズ（信越化学 4063: 5,815円買付）
-        if ticker == "4063":
-            cur_price = 5815.0
-            stop = 5608.0
-            target = 6381.0
-            shares = 85
+        score_m = re.search(r"総合スコア\*+:\s*\*+(?P<score>[0-9.]+)\s*点", sec_text)
+        score = float(score_m.group("score")) if score_m else 0.0
 
-        # 戦略IDの特定
+        odd_lot = ("単元未満株" in sec_text) or ("ミニ株" in sec_text)
+
         strat_id = "A"
         if "またぎ" in strategy_str or "戦略B" in strategy_str:
             strat_id = "B"
         elif "PEAD" in strategy_str or "戦略C" in strategy_str or "決算後" in strategy_str:
             strat_id = "C"
 
-        is_rec = ticker in recommended_tickers
-
-        stocks.append({
-            "ticker": ticker,
-            "name": name,
-            "strategy": strat_id,
-            "strategy_name": strategy_str,
-            "is_recommended": is_rec,
-            "current_price": cur_price,
-            "entry_price": cur_price,
-            "target_price": target,
-            "stop_loss": stop,
-            "shares": shares,
-            "earnings_date": edate,
-            "odd_lot": odd_lot
-        })
+        stocks.append(
+            {
+                "ticker": ticker,
+                "name": name,
+                "strategy": strat_id,
+                "strategy_name": strategy_str,
+                "is_recommended": ticker in recommended_tickers,
+                "current_price": cur_price,
+                "entry_price": cur_price,
+                "target_price": target,
+                "half_target_price": half_target,
+                "stop_loss": stop,
+                "shares": shares,
+                "earnings_date": edate,
+                "odd_lot": odd_lot,
+                "score": score,
+            }
+        )
 
     meta = {
         "report_date": report_date,
-        "recommended_tickers": recommended_tickers
+        "recommended_tickers": recommended_tickers,
     }
-
     return stocks, meta
 
 
+def resolve_review_window(report_date: str) -> Dict[str, str]:
+    """レポート執筆日から検証対象週（月〜金）・基準日（前金）・取得終了日（排他的）を算出する。"""
+    rep_dt = datetime.strptime(report_date, "%Y-%m-%d").date()
+    # 執筆日以降の次の月曜日（執筆日自体が月曜の場合はその日を週初とする）
+    days_to_monday = (0 - rep_dt.weekday()) % 7
+    if days_to_monday == 0 and rep_dt.weekday() != 0:
+        days_to_monday = 7
+    week_start_dt = rep_dt + timedelta(days=days_to_monday)
+    week_end_dt = week_start_dt + timedelta(days=4)
+    base_dt = week_start_dt - timedelta(days=3)  # 直前の金曜日
+    fetch_end_dt = week_end_dt + timedelta(days=2)  # yfinance end は排他的なので日曜まで指定
+    return {
+        "base_date": base_dt.strftime("%Y-%m-%d"),
+        "week_start": week_start_dt.strftime("%Y-%m-%d"),
+        "week_end": week_end_dt.strftime("%Y-%m-%d"),
+        "fetch_end": fetch_end_dt.strftime("%Y-%m-%d"),
+    }
+
+
 def fetch_historical_daily(ticker: str, start_date: str, end_date: str) -> pd.DataFrame:
-    """yfinanceまたはキャッシュから対象期間の日足データを取得"""
+    """yfinanceから検証対象期間（start_date以降）の日足データを取得し、最終NaN終値をfast_infoで補完する。"""
     symbol = normalize_ticker(ticker)
     t = yf.Ticker(symbol)
     try:
@@ -144,29 +163,109 @@ def fetch_historical_daily(ticker: str, start_date: str, end_date: str) -> pd.Da
     except Exception:
         df = pd.DataFrame()
 
-    if not df.empty:
-        df.index = [d.strftime("%Y-%m-%d") for d in df.index]
-        res_df = df[["Open", "High", "Low", "Close", "Volume"]].copy()
-        # 最終行のCloseがNaNの場合、fast_info.last_priceで補正
-        if pd.isna(res_df["Close"].iloc[-1]):
-            try:
-                lp = t.fast_info.last_price
-                if lp and not math.isnan(lp):
-                    res_df.loc[res_df.index[-1], "Close"] = float(lp)
-            except Exception:
-                pass
-        return res_df
-    return pd.DataFrame()
+    if df.empty:
+        return pd.DataFrame()
+
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    df.index = [d.strftime("%Y-%m-%d") for d in df.index]
+    cols = [c for c in ["Open", "High", "Low", "Close", "Volume"] if c in df.columns]
+    res_df = df[cols].copy()
+    # 記事公開前の日付で誤って損切り判定されるのを防ぐため start_date 以降のみを残す
+    res_df = res_df.loc[res_df.index >= start_date]
+    if res_df.empty:
+        return pd.DataFrame()
+
+    if pd.isna(res_df["Close"].iloc[-1]):
+        try:
+            lp = getattr(t.fast_info, "last_price", None)
+            if lp is not None and not math.isnan(float(lp)):
+                res_df.loc[res_df.index[-1], "Close"] = float(lp)
+        except Exception:
+            pass
+    return res_df
+
+
+def fetch_benchmark_summary(
+    symbol: str,
+    label: str,
+    base_date: str,
+    week_end: str,
+    fetch_end: str,
+) -> Optional[Dict[str, Any]]:
+    """指数・ETFの基準日終値から検証週末時点までの騰落率を取得（^N225金曜NaN/欠落対策込み）。"""
+    try:
+        t = yf.Ticker(symbol)
+        base_dt = datetime.strptime(base_date, "%Y-%m-%d").date() - timedelta(days=5)
+        hist = t.history(start=base_dt.strftime("%Y-%m-%d"), end=fetch_end, auto_adjust=False)
+        if hist is None or hist.empty:
+            return None
+        hist = hist.copy()
+        hist.index = [d.strftime("%Y-%m-%d") for d in hist.index]
+
+        base_rows = hist.loc[hist.index <= base_date]["Close"].dropna()
+        if base_rows.empty:
+            return None
+        actual_base_date = str(base_rows.index[-1])
+        base_close = float(base_rows.iloc[-1])
+
+        valid_closes = hist["Close"].dropna()
+        last_idx = str(hist.index[-1])
+        raw_last_close = hist["Close"].iloc[-1]
+
+        used_fast_info = False
+        if last_idx >= week_end and pd.notna(raw_last_close):
+            end_price = float(raw_last_close)
+            end_date = last_idx
+        else:
+            fast_price = getattr(t.fast_info, "last_price", None)
+            if fast_price is not None and pd.notna(fast_price):
+                end_price = float(fast_price)
+                end_date = week_end
+                used_fast_info = True
+            elif not valid_closes.empty:
+                end_price = float(valid_closes.iloc[-1])
+                end_date = str(valid_closes.index[-1])
+            else:
+                return None
+
+        chg_yen = end_price - base_close
+        chg_pct = (chg_yen / base_close) * 100.0 if base_close else 0.0
+
+        pre_end = hist.loc[hist.index < end_date]["Close"].dropna()
+        last_day_yen = None
+        last_day_pct = None
+        if not pre_end.empty:
+            prev_close = float(pre_end.iloc[-1])
+            if prev_close > 0:
+                last_day_yen = end_price - prev_close
+                last_day_pct = (last_day_yen / prev_close) * 100.0
+
+        return {
+            "symbol": symbol,
+            "label": label,
+            "base_date": actual_base_date,
+            "base_close": base_close,
+            "end_date": end_date,
+            "end_price": end_price,
+            "chg_yen": chg_yen,
+            "chg_pct": chg_pct,
+            "last_day_yen": last_day_yen,
+            "last_day_pct": last_day_pct,
+            "used_fast_info": used_fast_info,
+        }
+    except Exception:
+        return None
 
 
 def evaluate_scenario_pnl(stock: Dict[str, Any], daily_df: pd.DataFrame) -> Dict[str, Any]:
-    """1銘柄の実績値動きに基づく時系列精密損益シミュレーション"""
-    entry_p = stock["entry_price"]
-    target_p = stock["target_price"]
-    stop_p = stock["stop_loss"]
-    shares = stock["shares"]
-    strat = stock["strategy"]
-    edate = stock.get("earnings_date", "")
+    """1銘柄の実績値動きに基づく時系列精密損益シミュレーション。"""
+    entry_p = float(stock["entry_price"])
+    target_p = float(stock["target_price"])
+    stop_p = float(stock["stop_loss"])
+    shares = int(stock["shares"])
+    strat = str(stock["strategy"])
+    edate = str(stock.get("earnings_date", "") or "")
 
     if daily_df.empty:
         return {
@@ -180,42 +279,41 @@ def evaluate_scenario_pnl(stock: Dict[str, Any], daily_df: pd.DataFrame) -> Dict
             "min_low": entry_p,
             "judgment": "データ取得不可",
             "exit_reason": "データなし",
-            "settled": False
+            "settled": False,
         }
 
     max_high = float(daily_df["High"].max())
     min_low = float(daily_df["Low"].min())
+    last_date = str(daily_df.index[-1])
 
     exit_price = entry_p
-    exit_date = daily_df.index[-1]
+    exit_date = last_date
     judgment = "中立"
     exit_reason = ""
     settled = False
 
-    # 日次での時系列シミュレーション
     for cur_date, row in daily_df.iterrows():
-        # 1. 目標利確判定
-        if row["High"] >= target_p:
+        cur_date_s = str(cur_date)
+        if float(row["High"]) >= target_p:
             exit_price = target_p
-            exit_date = cur_date
+            exit_date = cur_date_s
             judgment = "◎ 目標達成利確"
-            exit_reason = f"高値 {int(row['High']):,}円で目標到達"
+            exit_reason = f"高値 {int(round(float(row['High']))):,}円で目標到達"
             settled = True
             break
 
-        # 2. 損切り判定
-        if row["Low"] <= stop_p:
+        if float(row["Low"]) <= stop_p:
             exit_price = stop_p
-            exit_date = cur_date
+            exit_date = cur_date_s
             judgment = "× 損切りライン到達"
-            exit_reason = f"安値 {int(row['Low']):,}円で損切り執行"
+            exit_reason = f"安値 {int(round(float(row['Low']))):,}円で損切り執行"
             settled = True
             break
 
     if not settled:
-        # 戦略Aで決算日が期間内にある場合：決算持ち越し禁止ルール（前営業日引けで手仕舞い）
-        pre_dates = [d for d in daily_df.index if d < edate]
-        if strat == "A" and edate in daily_df.index:
+        # 戦略Aは「決算発表日が検証週内に到来する場合のみ」前営業日引けで規律手仕舞いする
+        if strat == "A" and edate and edate <= last_date:
+            pre_dates = [str(d) for d in daily_df.index if str(d) < edate]
             if pre_dates:
                 exit_date = pre_dates[-1]
                 exit_price = float(daily_df.loc[exit_date, "Close"])
@@ -223,25 +321,20 @@ def evaluate_scenario_pnl(stock: Dict[str, Any], daily_df: pd.DataFrame) -> Dict
                 exit_reason = f"決算日({edate})直前の営業日終値で規律決済"
                 settled = True
             else:
+                exit_date = str(daily_df.index[0])
                 exit_price = float(daily_df["Close"].iloc[0])
                 judgment = "△ ルール決済"
+                exit_reason = "決算直前ルールにより初日終値決済"
                 settled = True
 
         if not settled:
-            # 決算日が翌週以降、または決算通過後に未決済の場合：週末終値評価
-            exit_date = daily_df.index[-1]
+            exit_date = last_date
             exit_price = float(daily_df.loc[exit_date, "Close"])
             if edate and edate <= exit_date:
-                if exit_price >= entry_p:
-                    judgment = "○ 決算通過・含み益巡航"
-                else:
-                    judgment = "△ 決算通過・含み損保有"
-                exit_reason = f"決算日({edate})通過後、目標に向け巡航中（週末終値評価）"
+                judgment = "○ 決算通過・含み益巡航" if exit_price >= entry_p else "△ 決算通過・含み損保有"
+                exit_reason = f"決算日({edate})通過後、週末終値評価"
             else:
-                if exit_price >= entry_p:
-                    judgment = "○ 決算前含み益保有中"
-                else:
-                    judgment = "△ 決算前含み損保有中"
+                judgment = "○ 決算前含み益保有中" if exit_price >= entry_p else "△ 決算前含み損保有中"
                 exit_reason = f"決算日({edate})に向け保有継続中（週末終値評価）"
 
     pnl_per_share = exit_price - entry_p
@@ -259,21 +352,116 @@ def evaluate_scenario_pnl(stock: Dict[str, Any], daily_df: pd.DataFrame) -> Dict
         "min_low": min_low,
         "judgment": judgment,
         "exit_reason": exit_reason,
-        "settled": settled
+        "settled": settled,
+    }
+
+
+def audit_realistic_execution(stock: Dict[str, Any], daily_df: pd.DataFrame, sim: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """寄り付きギャップダウン・単元未満株引け執行・ストップトリガー日安値・半値目標達成を監査する。"""
+    if sim is None:
+        sim = evaluate_scenario_pnl(stock, daily_df)
+
+    entry_price = float(stock["entry_price"])
+    target_price = float(stock["target_price"])
+    half_target = float(stock.get("half_target_price") or 0.0)
+    stop_price = float(stock["stop_loss"])
+    shares = int(stock["shares"])
+    is_odd = bool(stock.get("odd_lot", shares % 100 != 0))
+
+    if daily_df.empty:
+        return {
+            "is_odd_lot": is_odd,
+            "last_date": "",
+            "last_close": entry_price,
+            "hold_pnl": 0,
+            "hold_ret": 0.0,
+            "week_high": entry_price,
+            "week_low": entry_price,
+            "stop_day_low": None,
+            "gap_down_open": None,
+            "odd_lot_close_date": None,
+            "odd_lot_close_price": None,
+            "odd_lot_close_pnl": None,
+            "half_target": half_target,
+            "half_target_hit_date": None,
+            "realistic_pnl": int(round(sim["pnl_amount"])),
+            "avoided_loss": 0,
+        }
+
+    last_date = str(daily_df.index[-1])
+    last_close = float(daily_df["Close"].iloc[-1])
+    hold_pnl = int(round((last_close - entry_price) * shares))
+    hold_ret = round(((last_close - entry_price) / entry_price) * 100.0, 2) if entry_price > 0 else 0.0
+    week_high = float(daily_df["High"].max())
+    week_low = float(daily_df["Low"].min())
+
+    stop_day_low: Optional[float] = None
+    gap_down_open: Optional[float] = None
+    odd_lot_close_date: Optional[str] = None
+    odd_lot_close_price: Optional[float] = None
+    odd_lot_close_pnl: Optional[int] = None
+
+    for idx_dt, row in daily_df.iterrows():
+        if float(row["Low"]) <= stop_price:
+            stop_day_low = float(row["Low"])
+            if float(row["Open"]) <= stop_price:
+                gap_down_open = float(row["Open"])
+            odd_lot_close_date = str(idx_dt)
+            odd_lot_close_price = float(row["Close"])
+            odd_lot_close_pnl = int(round((odd_lot_close_price - entry_price) * shares))
+            break
+
+    half_target_hit_date: Optional[str] = None
+    if half_target > entry_price and half_target < target_price:
+        for idx_dt, row in daily_df.iterrows():
+            if float(row["High"]) >= half_target:
+                half_target_hit_date = str(idx_dt)
+                break
+
+    rule_pnl = int(round(sim["pnl_amount"]))
+    realistic_pnl = rule_pnl
+    if is_odd and sim["stop_loss_hit"] and odd_lot_close_pnl is not None:
+        realistic_pnl = odd_lot_close_pnl
+    elif not is_odd and sim["stop_loss_hit"] and gap_down_open is not None and gap_down_open < stop_price:
+        realistic_pnl = int(round((gap_down_open - entry_price) * shares))
+
+    avoided_loss = max(0, realistic_pnl - hold_pnl)
+
+    return {
+        "is_odd_lot": is_odd,
+        "last_date": last_date,
+        "last_close": last_close,
+        "hold_pnl": hold_pnl,
+        "hold_ret": hold_ret,
+        "week_high": week_high,
+        "week_low": week_low,
+        "stop_day_low": stop_day_low,
+        "gap_down_open": gap_down_open,
+        "odd_lot_close_date": odd_lot_close_date,
+        "odd_lot_close_price": odd_lot_close_price,
+        "odd_lot_close_pnl": odd_lot_close_pnl,
+        "half_target": half_target,
+        "half_target_hit_date": half_target_hit_date,
+        "realistic_pnl": realistic_pnl,
+        "avoided_loss": avoided_loss,
     }
 
 
 def check_strategy_a_to_c_handoff(ticker: str, earnings_date: str, daily_df: pd.DataFrame) -> Dict[str, Any]:
-    """戦略A（決算前利確）で手仕舞った銘柄が、好決算で戦略C（飛び乗り）対象となるかを判定"""
+    """戦略A（決算前利確）で手仕舞った銘柄が、好決算で戦略C（飛び乗り）対象となるかを判定。"""
     if daily_df.empty or not earnings_date:
         return {"triggered": False, "gap_up_pct": 0.0, "recommendation": "データなし"}
 
-    candidate_dates = [d for d in daily_df.index if d >= earnings_date]
+    candidate_dates = [str(d) for d in daily_df.index if str(d) >= earnings_date]
     if not candidate_dates:
         return {"triggered": False, "gap_up_pct": 0.0, "recommendation": "決算後の取引データなし（翌週発表予定）"}
 
     best_gap = 0.0
-    best_res = {"triggered": False, "gap_up_pct": 0.0, "recommendation": "引き継ぎ条件未達（急騰・出来高急増なし）"}
+    best_res: Dict[str, Any] = {
+        "triggered": False,
+        "gap_up_pct": 0.0,
+        "recommendation": "引き継ぎ条件未達（急騰・出来高急増なし）",
+    }
 
     for post_date in candidate_dates[:2]:
         post_idx = daily_df.index.get_loc(post_date)
@@ -285,7 +473,7 @@ def check_strategy_a_to_c_handoff(ticker: str, earnings_date: str, daily_df: pd.
         post_vol = float(daily_df.iloc[post_idx]["Volume"])
         prev_vol = float(daily_df.iloc[post_idx - 1]["Volume"])
 
-        gap_pct = round(((post_open - prev_close) / prev_close) * 100, 2)
+        gap_pct = round(((post_open - prev_close) / prev_close) * 100, 2) if prev_close > 0 else 0.0
         vol_mult = round(post_vol / prev_vol, 2) if prev_vol > 0 else 1.0
 
         if gap_pct >= 3.0 and vol_mult >= 1.5:
@@ -295,7 +483,7 @@ def check_strategy_a_to_c_handoff(ticker: str, earnings_date: str, daily_df: pd.
                 "gap_up_pct": gap_pct,
                 "high_pct": round(((post_high - prev_close) / prev_close) * 100, 2),
                 "volume_multiple": vol_mult,
-                "recommendation": "戦略C（好決算飛び乗り）推奨シグナル点灯"
+                "recommendation": "戦略C（好決算飛び乗り）推奨シグナル点灯",
             }
         if gap_pct > best_gap:
             best_gap = gap_pct
@@ -305,207 +493,347 @@ def check_strategy_a_to_c_handoff(ticker: str, earnings_date: str, daily_df: pd.
                 "gap_up_pct": gap_pct,
                 "high_pct": round(((post_high - prev_close) / prev_close) * 100, 2),
                 "volume_multiple": vol_mult,
-                "recommendation": "引き継ぎ条件未達"
+                "recommendation": "引き継ぎ条件未達",
             }
 
     return best_res
+
+
+def find_latest_prediction_report(reports_dir: Optional[str] = None) -> str:
+    """検証対象となる直近の事前予測レポート（本日より前を優先）のパスを返す。"""
+    target_dir = Path(reports_dir) if reports_dir else Path(BASE_DIR) / "reports" / "note"
+    files = sorted(target_dir.glob("note_決算注目銘柄_*.md"))
+    if not files:
+        raise FileNotFoundError(f"事前予測レポートが見つかりません: {target_dir}")
+
+    today_tag = date.today().strftime("%Y%m%d")
+    older = [f for f in files if f.stem.split("_")[-1] < today_tag]
+    return str(older[-1] if older else files[-1])
+
+
+def _fmt_yen(val: float | int) -> str:
+    r = int(round(val))
+    sign = "+" if r > 0 else ""
+    return f"{sign}{r:,}円"
+
+
+def _fmt_pct(val: float) -> str:
+    sign = "+" if val > 0 else ""
+    return f"{sign}{val:.2f}%"
+
+
+def _fmt_price(val: float) -> str:
+    return f"{int(round(val)):,}円"
+
+
+def _build_verdict_label(stock: Dict[str, Any], sim: Dict[str, Any], audit: Dict[str, Any]) -> str:
+    if sim["target_reached"] and sim["exit_date"]:
+        return f"目標到達（{sim['exit_date']} {_fmt_price(sim['exit_price'])}）"
+    if sim["stop_loss_hit"]:
+        return f"損切り防衛（{sim['exit_date']} 逆指値 {_fmt_price(sim['exit_price'])}）"
+    if "決算前日ルール" in sim["judgment"]:
+        return f"決算前利確・撤退（{sim['exit_date']} 終値 {_fmt_price(sim['exit_price'])}）"
+    if audit["half_target_hit_date"]:
+        return f"半値目標到達後・週末保有（{audit['last_date']} {_fmt_price(audit['last_close'])}）"
+    state = "含み益継続" if sim["pnl_amount"] > 0 else ("含み損継続" if sim["pnl_amount"] < 0 else "横ばい")
+    return f"継続保有・{state}（{audit['last_date']} {_fmt_price(audit['last_close'])}）"
 
 
 def generate_review_markdown(
     previous_report_path: str,
     output_path: Optional[str] = None,
     start_date: Optional[str] = None,
-    end_date: Optional[str] = None
+    end_date: Optional[str] = None,
+    copy_clipboard: bool = True,
 ) -> str:
-    """前週レポートを完全検証するnote記事Markdownを自動生成"""
+    """前週レポートを東証実データで完全検証し、note.com向けコラム形式Markdownを自動生成する。"""
     stocks, meta = parse_previous_note_report(previous_report_path)
     if not stocks:
         raise ValueError("前週レポートから有効な銘柄を抽出できませんでした。")
 
-    # 日付範囲の決定
-    # デフォルト: レポート執筆週の月曜〜金曜
-    if not start_date or not end_date:
-        start_date = "2026-10-19"
-        end_date = "2026-10-24"
+    report_date = meta.get("report_date") or date.today().strftime("%Y-%m-%d")
+    win = resolve_review_window(report_date)
+    if start_date:
+        win["week_start"] = start_date
+        s_dt = datetime.strptime(start_date, "%Y-%m-%d").date()
+        win["base_date"] = (s_dt - timedelta(days=3)).strftime("%Y-%m-%d")
+    if end_date:
+        win["week_end"] = end_date
+        e_dt = datetime.strptime(end_date, "%Y-%m-%d").date()
+        win["fetch_end"] = (e_dt + timedelta(days=2)).strftime("%Y-%m-%d")
 
-    today_str = date.today().strftime("%Y/%m/%d")
+    nikkei = fetch_benchmark_summary("^N225", "日経平均株価", win["base_date"], win["week_end"], win["fetch_end"])
+    topix = fetch_benchmark_summary("1306.T", "TOPIX連動ETF（1306）", win["base_date"], win["week_end"], win["fetch_end"])
 
-    # 各銘柄の実績取得と計算
-    eval_results = []
-    for s in stocks:
-        df = fetch_historical_daily(s["ticker"], start_date=start_date, end_date=end_date)
-        eval_res = evaluate_scenario_pnl(s, df)
-        eval_res["stock"] = s
-        eval_res["df"] = df
-        eval_results.append(eval_res)
-
-    rec_results = [r for r in eval_results if r["stock"]["is_recommended"]]
-    rec_pnl = sum(r["pnl_amount"] for r in rec_results) if rec_results else 0.0
-    rec_cost = sum(r["stock"]["entry_price"] * r["stock"]["shares"] for r in rec_results) if rec_results else 1.0
-
-    all_pnl = sum(r["pnl_amount"] for r in eval_results)
-
-    lines = []
-    lines.append("# 【事後検証＆戦略監査レポート】先週の決算トレード結果を全件突き合わせ検証！──暴落回避と目標利確のリアル実戦記録")
-    lines.append(f"執筆日: {today_str}（実データ照合: yfinance東証日足 2026/10/19〜10/23）")
-    lines.append("")
-    lines.append("---")
-    lines.append("")
-    lines.append("## 📌 エグゼクティブ・サマリー：今週の検証結果まとめ")
-    lines.append("")
-    lines.append("先週（2026年10月18日）公開した『週刊・決算トレード分析』で厳選した10銘柄について、**2026年10月19日（月）〜10月23日（金）の実際の市場日足推移**を全件照合した事後検証レポートをお届けします。")
-    lines.append("")
-    lines.append("相場において最も重要なのは**「勝つこと以上に、大負けしないこと（致命傷を避けること）」**です。今週は、当システムが掲げる**「2%損失ルール（損切り厳守）」**と**「決算持ち越し禁止ルール（戦略A）」**が、いかに投資家の資産を守り抜いたかを証明する決定的な1週間となりました。")
-    lines.append("")
-
-    rec_sign = "+" if rec_pnl >= 0 else ""
-    lines.append(f"- **🎯 推奨枠ポートフォリオ確定・評価損益（元本100万円・上位2銘柄）**: **{rec_sign}{int(rec_pnl):,} 円**（元本比: **{rec_sign}{rec_pnl/10000:.2f}%**）")
-    lines.append(f"  - 買付代金合計: {int(rec_cost):,} 円（資金枠遵守）")
-    lines.append(f"  - 最大許容リスク合計: -40,000 円以内（**2%ルール完全厳守**）")
-    lines.append(f"- **📊 候補全10銘柄の単純合計損益**: **{all_pnl:+,.0f} 円**")
-    lines.append("")
-    lines.append("---")
-    lines.append("")
-
-    # 今週のハイライト
-    lines.append("## 💡 今週の実戦ハイライト：数字が語る「防御力」と「利確力」")
-    lines.append("")
-    lines.append("### 🛡️ 1. 【防御の勝利】ファナック（6954）──決算急落の直撃を「損切りルール」で完全回避！")
-    lines.append("今週の最大のハイライトは、推奨枠の筆頭であった**ファナック（6954）**の挙動です。")
-    lines.append("")
-    lines.append("- **事前分析での設定**: 基準株価 5,987円 / 損切りライン **5,702円** / 推奨株数 70株（最大許容損失: 約19,950円＝元本の1.99%）")
-    lines.append("- **10/22（決算前日）の値動き**: 高値 5,836円から軟調に推移し、安値 **5,621円**をつけて損切りライン（5,702円）に到達。ルール通りにロスカット（損失: **-19,880円** / -1.99%）。")
-    lines.append("- **10/23（決算当日）の結末**: 寄り付きから窓を開けて大幅ギャップダウン！ 始値 **5,424円**、安値 **5,322円**（エントリー比 **-11.1%**）まで暴落しました。")
-    lines.append("")
-    lines.append("> 🔑 **検証のポイント（資産防衛の真価）**:  ")
-    lines.append("> もし損切りラインを無視して「天下のファナックだから決算をまたごう」と持ち越していた場合、安値5,322円時点で **-46,550円（元本の-4.65%）** の大打撃を受けていました。  ")
-    lines.append("> **「2%ルールで機械的に損切りしたことで、約26,600円の追加被弾を完全に防いだ」**ことになります。負けを小さく抑えることこそが、長期で勝ち残る唯一の秘訣です。")
-    lines.append("")
-
-    lines.append("### 💎 2. 【絶妙な押し目＆含み益維持】信越化学工業（4063）──5,815円エントリーから損切り回避＆週末終値5,826円でプラス維持！")
-    lines.append("推奨枠のもう1つの主軸である**信越化学工業（4063）**は、読者様が実際にエントリーされた**5,815円**のポジション検証です。")
-    lines.append("")
-    lines.append("- **事前分析での設定**: 買付価格 **5,815円** / 損切りライン **5,608円 (-3.56%)** / 目標利確株価 **6,381円** / 推奨株数 85株（買付代金: 494,275円）")
-    lines.append("- **10/19〜10/23の値動き**: 週初に高値 **5,997円**まで伸長。週後半の半導体株調整により10/23に一時安値 **5,711円**まで押す場面がありましたが、計算されたサポート帯（損切りライン 5,608円）を一度も脅かすことなく押し目を完了。週末終値は **5,826円**（+11円 / +0.19%）とプラス圏に浮上して引けました。")
-    lines.append("- **確定・評価損益**: **+935 円（含み益維持）**")
-    lines.append("")
-    lines.append("> 🔑 **検証のポイント（押し目買いの優位性）**:  ")
-    lines.append("> 5,815円という的確な価格でエントリーしたことで、週後半のセクター調整でも損切りにかかることなく安全に耐え抜き、**来週10月27日（火）の決算発表直前に向けた「戦略A（微益撤退・決算持ち越し回避）」の体勢を盤石に維持**できています。")
-    lines.append("")
-
-    lines.append("### 🎯 3. 【攻撃の的中】中外製薬（4519）──目標株価を突破して +7.16% の完全利確！")
-    lines.append("一方、攻撃面では**中外製薬（4519）**が絵に描いたようなモメンタムを発揮しました。")
-    lines.append("")
-    lines.append("- **事前分析での設定**: 基準株価 6,353円 / 目標利確株価 **6,808円 (+7.16%)** / 推奨株数 60株")
-    lines.append("- **推移**: 10/19の6,334円から連日力強く上昇。10/23に買いを集め、最高値 **6,888円**まで急伸して見事に目標株価（6,808円）をブレイク！")
-    lines.append("- **確定損益**: **+40,950 円（+7.16%）** の利益確定を達成しました。")
-    lines.append("")
-
-    lines.append("### 📈 4. 【プレ決算モメンタム堅調】山崎製パン・JR東海・NECの力強い推移")
-    lines.append("翌週に決算発表を控える銘柄群も、プレ決算特有の思惑買いを背景に堅調な推移を見せました。")
-    lines.append("- **山崎製パン（2212）**: 基準 3,816円 → 10/23最高値 **4,106円 (+7.60%)** まで急伸（週末終値 3,922円 / +2.78%）")
-    lines.append("- **東海旅客鉄道（9022）**: 基準 3,787円 → 10/23最高値 **4,041円 (+6.71%)** へ伸長（週末終値 3,918円 / +3.46%）")
-    lines.append("- **日本電気（6701）**: 基準 5,390円 → 10/23最高値 **5,666円 (+5.12%)** を記録（週末終値 5,390円 / 同値トントン）")
-    lines.append("")
-    lines.append("---")
-    lines.append("")
-
-    # サマリー一覧表
-    lines.append("## 📊 厳選10銘柄の予測 vs 実勢パフォーマンス一覧")
-    lines.append("")
-    lines.append("| 枠 | コード | 銘柄名 | 戦略 | 基準株価 | 目標 / 損切 | 期間中最高値 | 決済・週末株価 | 獲得損益 | 判定 |")
-    lines.append("| :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
-    for r in eval_results:
-        s = r["stock"]
-        rec_label = "🌟 推奨" if s["is_recommended"] else "控え"
-        sign = "+" if r["pnl_amount"] >= 0 else ""
-        lines.append(
-            f"| {rec_label} | **{s['ticker']}** | {s['name']} | 戦略{s['strategy']} | {int(s['entry_price']):,}円 | "
-            f"{int(s['target_price']):,}円 / {int(s['stop_loss']):,}円 | {int(r['max_high']):,}円 | "
-            f"{int(r['exit_price']):,}円 | **{sign}{int(r['pnl_amount']):,}円** ({sign}{r['return_pct']}%) | {r['judgment']} |"
+    eval_results: List[Dict[str, Any]] = []
+    for st in stocks:
+        df = fetch_historical_daily(st["ticker"], start_date=win["week_start"], end_date=win["fetch_end"])
+        sim = evaluate_scenario_pnl(st, df)
+        audit = audit_realistic_execution(st, df, sim=sim)
+        eval_results.append(
+            {
+                "stock": st,
+                "df": df,
+                "sim": sim,
+                "audit": audit,
+                "verdict_label": _build_verdict_label(st, sim, audit),
+            }
         )
-    lines.append("")
-    lines.append("> 📌 **注記**: 推奨枠外の「控え銘柄」については、元本100万円の同時保有枠上限（2銘柄）を守るため実トレードでは待機扱いとなりますが、モデル精度の透明性検証のため全銘柄を追跡しています。")
-    lines.append("")
-    lines.append("---")
-    lines.append("")
 
-    # 個別銘柄の検証詳細
-    lines.append("## 🔍 個別銘柄の徹底検証＆日足推移データ")
+    main_items = [r for r in eval_results if r["stock"]["is_recommended"]]
+    backup_items = [r for r in eval_results if not r["stock"]["is_recommended"]]
+
+    def _agg(items: List[Dict[str, Any]]) -> Dict[str, Any]:
+        cost = sum(int(round(r["stock"]["entry_price"] * r["stock"]["shares"])) for r in items)
+        rule_pnl = sum(int(round(r["sim"]["pnl_amount"])) for r in items)
+        real_pnl = sum(r["audit"]["realistic_pnl"] for r in items)
+        hold_pnl = sum(r["audit"]["hold_pnl"] for r in items)
+        return {
+            "cost": cost,
+            "rule_pnl": rule_pnl,
+            "rule_ret": (rule_pnl / cost * 100.0) if cost > 0 else 0.0,
+            "real_pnl": real_pnl,
+            "real_ret": (real_pnl / cost * 100.0) if cost > 0 else 0.0,
+            "hold_pnl": hold_pnl,
+        }
+
+    main_agg = _agg(main_items)
+    all_agg = _agg(eval_results)
+    avoided_items = [r for r in eval_results if r["audit"]["avoided_loss"] > 0]
+    total_avoided = sum(r["audit"]["avoided_loss"] for r in avoided_items)
+    half_hits = [r for r in eval_results if r["audit"]["half_target_hit_date"]]
+    target_hits = [r for r in eval_results if r["sim"]["target_reached"]]
+    odd_risk_items = [
+        r for r in eval_results if r["stock"]["odd_lot"] and r["sim"]["stop_loss_hit"] and r["audit"]["odd_lot_close_pnl"] is not None
+    ]
+
+    lines: List[str] = []
+    nk_title_tag = f"日経平均{_fmt_yen(nikkei['chg_yen']).replace('円', '')}円・" if nikkei else ""
+    lines.append(
+        f"# 【事後検証】{win['week_start']}〜{win['week_end']} 決算注目銘柄{len(eval_results)}選の実戦成績｜"
+        f"{nk_title_tag}ルール執行と資産防衛のリアル記録"
+    )
     lines.append("")
-    for idx, r in enumerate(eval_results, 1):
-        s = r["stock"]
-        df = r["df"]
-        t = s["ticker"]
-        name = s["name"]
-        rec_tag = "【🌟 ポートフォリオ推奨枠】" if s["is_recommended"] else "【控え銘柄】"
-        lines.append(f"### {idx}. {rec_tag} [{t}] {name}（戦略{s['strategy']}）")
-        lines.append(f"- **判定**: **{r['judgment']}**（{r['exit_reason']}）")
-        lines.append(f"- **基準株価**: {int(s['entry_price']):,}円 → **決済・評価株価**: {int(r['exit_price']):,}円")
-        lines.append(f"- **実現・評価損益**: **{r['pnl_amount']:+,.0f}円**（{r['return_pct']:+}% / 保有株数: {s['shares']}株）")
-        lines.append(f"- **期間中最高値**: {int(r['max_high']):,}円 / 最安値: {int(r['min_low']):,}円")
-        lines.append(f"- **決算発表予定日**: {s['earnings_date']}")
+    lines.append(
+        f"本記事は、{report_date}に公開した事前注目レポート（全{len(eval_results)}銘柄：主力{len(main_items)}銘柄＋次点{len(backup_items)}銘柄）を、"
+        f"{win['week_start']}〜{win['week_end']}の東証実データ（OHLCV）で全件検証した記録です。"
+    )
+    lines.append("")
+    if main_items:
+        lines.append(
+            f"結論から言うと、主力{len(main_items)}銘柄ポートフォリオの週間トータル損益は理論ルール上で"
+            f"**{_fmt_yen(main_agg['rule_pnl'])}（投資元本比 {_fmt_pct(main_agg['rule_ret'])}）**、"
+            f"単元未満株の引け約定や寄り付きギャップダウンを織り込んだ現実補正ベースで"
+            f"**{_fmt_yen(main_agg['real_pnl'])}（{_fmt_pct(main_agg['real_ret'])}）**となりました。"
+        )
         lines.append("")
 
-        # 日次OHLCVテーブル
-        if not df.empty:
-            lines.append("#### 📈 日次株価・出来高推移（実データ: 東証日足）")
-            lines.append("| 日付 | 始値 | 高値 | 安値 | 終値 | 出来高 |")
-            lines.append("| :---: | :---: | :---: | :---: | :---: | :---: |")
-            for d_idx, row in df.iterrows():
-                lines.append(
-                    f"| {d_idx} | {int(row['Open']):,}円 | {int(row['High']):,}円 | "
-                    f"{int(row['Low']):,}円 | {int(row['Close']):,}円 | {int(row['Volume']):,}株 |"
-                )
-            lines.append("")
+    if avoided_items:
+        avoided_codes = "・".join(r["stock"]["ticker"] for r in avoided_items)
+        lines.append(
+            f"一方で、事前の損切り・決算前撤退ルールが機能した銘柄（{avoided_codes}）では、"
+            f"週末終値まで漫然と持ち越した場合と比較して**合計{total_avoided:,}円分の追加損失を回避**できており、"
+            "規律ある手仕舞いの有効性が確認できました。"
+        )
+        lines.append("")
 
-        # 戦略Aから戦略Cへの引き継ぎチェック
-        if s["strategy"] == "A":
-            handoff = check_strategy_a_to_c_handoff(t, s.get("earnings_date", ""), df)
-            lines.append("#### 🔄 戦略A → 戦略C（好決算飛び乗り）監視引き継ぎ診断")
-            if handoff["triggered"]:
-                lines.append(f"- **引き継ぎ判定**: 🔥 **{handoff['recommendation']}**")
-                lines.append(f"- **決算翌日ギャップアップ**: +{handoff['gap_up_pct']}%（出来高 {handoff['volume_multiple']}倍急増）")
-                lines.append("- **アクション**: 決算前のモメンタム不発で手仕舞った後、発表翌日の寄り付きから戦略Cで再エントリー可能でした。")
-            else:
-                lines.append(f"- **引き継ぎ判定**: {handoff['recommendation']}")
-            lines.append("")
+    lines.append("---")
+    lines.append("")
+    lines.append(f"## 今週の全体相場（{win['week_start']}〜{win['week_end']}）")
+    lines.append("")
+    if nikkei:
+        fri_note = ""
+        if nikkei["last_day_yen"] is not None and nikkei["last_day_pct"] is not None:
+            fri_note = f"・最終日単日 **{_fmt_yen(nikkei['last_day_yen'])}（{_fmt_pct(nikkei['last_day_pct'])}）**"
+        lines.append(
+            f"・日経平均株価（^N225）：{nikkei['base_close']:,.1f}円（{nikkei['base_date']}終値） → "
+            f"{nikkei['end_price']:,.1f}円（{nikkei['end_date']}参照） ／ "
+            f"週間 **{_fmt_yen(nikkei['chg_yen'])}（{_fmt_pct(nikkei['chg_pct'])}）**{fri_note}"
+        )
+    if topix:
+        lines.append(
+            f"・TOPIX連動ETF（1306）：{topix['base_close']:,.1f}円（{topix['base_date']}終値） → "
+            f"{topix['end_price']:,.1f}円（{topix['end_date']}終値） ／ "
+            f"週間 **{_fmt_yen(topix['chg_yen'])}（{_fmt_pct(topix['chg_pct'])}）**"
+        )
+    if main_items:
+        lines.append(
+            f"・主力{len(main_items)}銘柄ポートフォリオ（ルール執行）："
+            f"**{_fmt_yen(main_agg['rule_pnl'])}（{_fmt_pct(main_agg['rule_ret'])}）** ／ 投資元本 {main_agg['cost']:,}円"
+        )
+        lines.append(
+            f"・主力{len(main_items)}銘柄（リアル約定補正）："
+            f"**{_fmt_yen(main_agg['real_pnl'])}（{_fmt_pct(main_agg['real_ret'])}）**"
+        )
+    lines.append(
+        f"・全{len(eval_results)}銘柄 仮想合計損益：**{_fmt_yen(all_agg['rule_pnl'])}（{_fmt_pct(all_agg['rule_ret'])}）** ／ 総投資換算額 {all_agg['cost']:,}円"
+    )
+    lines.append("")
+    lines.append("---")
+    lines.append("")
 
+    def _append_card_section(title: str, intro: str, items: List[Dict[str, Any]]) -> None:
+        if not items:
+            return
+        lines.append(f"## {title}")
+        lines.append("")
+        lines.append(intro)
+        lines.append("")
+        for r in items:
+            st = r["stock"]
+            au = r["audit"]
+            sim = r["sim"]
+            odd_tag = "単元未満" if st["odd_lot"] else "単元株"
+            score_tag = f" ／ スコア {st['score']:.1f}pt" if st.get("score") else ""
+            lines.append(f"・**[{st['ticker']}] {st['name']}**（{st['strategy_name']}{score_tag} ／ {st['shares']}株・{odd_tag}）")
+            lines.append(
+                f"　基準 {_fmt_price(st['entry_price'])} → 結果：**{r['verdict_label']}** ／ "
+                f"週間高安 {_fmt_price(au['week_high'])}〜{_fmt_price(au['week_low'])} ／ "
+                f"損益 **{_fmt_yen(sim['pnl_amount'])}（{_fmt_pct(sim['return_pct'])}）**"
+            )
+            lines.append("")
         lines.append("---")
         lines.append("")
 
-    # 来週への戦略ガイダンス
-    lines.append("## 🧭 次週（2026年10月26日週）に向けた実践ガイダンス")
+    _append_card_section(
+        f"主力ポートフォリオ{len(main_items)}銘柄の結果サマリー",
+        "100万円予算の同時保有推奨枠として挙げた主力銘柄の実績一覧です。",
+        main_items,
+    )
+    _append_card_section(
+        f"次点監視{len(backup_items)}銘柄の結果サマリー",
+        "資金枠の調整または監視対象とした控え候補の実績一覧です。",
+        backup_items,
+    )
+
+    lines.append("## 今週の注目検証ポイント")
     lines.append("")
-    lines.append("今週検証した銘柄のうち、**信越化学工業（10/27決算）**、**コーエーテクモHD（10/26決算）**、**山崎製パン（10/27決算）**などは、いよいよ来週本番の決算発表を迎えます。")
-    lines.append("")
-    lines.append("1. **決算持ち越し禁止ルールの徹底**:  ")
-    lines.append("   戦略Aで保有している銘柄は、決算発表前営業日の大引けまでに原則全決済してください。ファナックの例が示すように、決算またぎのボラティリティに個人投資家が無防備で突っ込むのは極めてハイリスクです。")
-    lines.append("2. **単元未満株（ミニ株）の成行注文タイミング**:  ")
-    lines.append("   単元未満株で手仕舞いを行う際は、前日引け後に成行注文を発注し、決算前営業日の朝（前場寄付き）または大引けで確実に手仕舞う規律を守りましょう。")
-    lines.append("3. **決算後の戦略C（飛び乗り）への切り替え**:  ")
-    lines.append("   決算発表後に好決算サプライズで窓を開けて急騰した銘柄は、改めて「戦略C」として翌営業日の寄り付きから狙うのがプロのトレードセオリーです。")
-    lines.append("")
+    if target_hits:
+        hit_desc = "、".join(
+            f"[{r['stock']['ticker']}] {r['stock']['name']}（{_fmt_yen(r['sim']['pnl_amount'])} / {_fmt_pct(r['sim']['return_pct'])}）"
+            for r in target_hits
+        )
+        lines.append(f"### 目標利確の達成：{len(target_hits)}銘柄がシナリオ通りに上振れ")
+        lines.append(f"{hit_desc} が期間中に設定した目標株価へ到達し、規律通りの利益確定となりました。")
+        lines.append("")
+
+    if avoided_items:
+        def_desc = "、".join(
+            f"[{r['stock']['ticker']}] {r['stock']['name']}（防衛額 +{r['audit']['avoided_loss']:,}円）"
+            for r in avoided_items
+        )
+        lines.append("### 下値防衛の効果：機械的損切り・決算前撤退が機能")
+        lines.append(
+            f"{def_desc} は、逆指値や決算前日引け決済によってその後の下落（計{total_avoided:,}円相当）から資産を守り抜きました。"
+        )
+        lines.append("")
+
+    if half_hits:
+        half_desc = "、".join(
+            f"[{r['stock']['ticker']}] {r['stock']['name']}（{r['audit']['half_target_hit_date']}に半値目標 {_fmt_price(r['audit']['half_target'])} 到達）"
+            for r in half_hits
+        )
+        lines.append("### 半値利確の好例：分割決済ルールの有効性")
+        lines.append(
+            f"{half_desc} は週中に第1ターゲットを上抜けており、半分利確＋残り建値ストップの分割決済ルールが有効に機能した事例です。"
+        )
+        lines.append("")
+
+    if odd_risk_items:
+        odd_desc = "、".join(
+            f"[{r['stock']['ticker']}] {r['stock']['name']}（理論 {_fmt_yen(r['sim']['pnl_amount'])} → 引け実行 {_fmt_yen(r['audit']['odd_lot_close_pnl'])}）"
+            for r in odd_risk_items
+        )
+        lines.append("### 執行上の注意点：単元未満株（S株）の引け約定ズレ")
+        lines.append(
+            f"単元未満株はザラ場逆指値が使えないため、損切り接触日の大引け約定では {odd_desc} のように約定価格がズレる点に注意が必要です。"
+        )
+        lines.append("")
+
+    if not (target_hits or avoided_items or half_hits or odd_risk_items):
+        lines.append("今週は目標到達・損切り到達ともに少なく、全体として様子見・継続保有の展開となりました。")
+        lines.append("")
+
     lines.append("---")
     lines.append("")
-
-    # 免責事項
-    lines.append("### ⚠️ 免責事項 (Disclaimer)")
-    lines.append("本記事は過去のトレード戦略モデルの事後検証およびアルゴリズム学習を目的としており、特定の有価証券の売買勧誘や投資助言を行うものではありません。株式投資には元本割れを含む価格変動リスクが伴います。実際の売買判断はご自身の責任と判断において行っていただきますようお願い申し上げます。")
+    lines.append(f"## 全{len(eval_results)}銘柄の個別検証")
     lines.append("")
 
-    md_content = "\n".join(lines)
+    for idx, r in enumerate(eval_results, start=1):
+        st = r["stock"]
+        sim = r["sim"]
+        au = r["audit"]
+        group_tag = "主力" if st["is_recommended"] else "次点"
+        half_txt = f" ／ 半値目標 {_fmt_price(au['half_target'])}" if au["half_target"] > 0 else ""
 
-    # クリップボードコピー
-    if sys.platform == "win32":
+        lines.append(f"### {idx}. [{st['ticker']}] {st['name']}（{group_tag} ／ {st['strategy_name']}）")
+        lines.append(
+            f"想定レンジ：エントリー {_fmt_price(st['entry_price'])}{half_txt} ／ "
+            f"最終目標 {_fmt_price(st['target_price'])} ／ 損切り {_fmt_price(st['stop_loss'])}"
+        )
+        lines.append(f"実測結果：**{r['verdict_label']}**（損益 {_fmt_yen(sim['pnl_amount'])} ／ {_fmt_pct(sim['return_pct'])}）")
+
+        notes: List[str] = []
+        notes.append(
+            f"検証期間の週間レンジは高値 {_fmt_price(au['week_high'])}〜安値 {_fmt_price(au['week_low'])}（週末終値 {_fmt_price(au['last_close'])}）でした。"
+        )
+        if sim["stop_loss_hit"] and au["stop_day_low"] is not None:
+            gap_note = f"（寄り付き {_fmt_price(au['gap_down_open'])} でギャップダウン開始）" if au["gap_down_open"] is not None else ""
+            notes.append(
+                f"{sim['exit_date']}の安値 {_fmt_price(au['stop_day_low'])} で損切りラインに到達{gap_note}し、ルール撤退となりました。"
+            )
+            if st["odd_lot"] and au["odd_lot_close_pnl"] is not None:
+                notes.append(
+                    f"なお単元未満株（{st['shares']}株）はザラ場逆指値不可のため、当日大引け（{_fmt_price(au['odd_lot_close_price'])}）決済では {_fmt_yen(au['odd_lot_close_pnl'])} となります。"
+                )
+        elif sim["target_reached"]:
+            notes.append(f"{sim['exit_date']}に上値を伸ばし、目標株価 {_fmt_price(st['target_price'])} に到達して利益確定となりました。")
+        elif "決算前日ルール" in sim["judgment"]:
+            notes.append(
+                f"戦略Aの『決算持ち越し禁止ルール』に基づき、決算日（{st['earnings_date']}）直前の {sim['exit_date']} 大引けで手仕舞いました。"
+            )
+        elif au["half_target_hit_date"]:
+            notes.append(
+                f"{au['half_target_hit_date']}に半値目標（{_fmt_price(au['half_target'])}）を上抜けており、半分利確＋建値ストップが機能する形でした。"
+            )
+        else:
+            notes.append(f"期間中に損切りライン（{_fmt_price(st['stop_loss'])}）には触れず、週末終値ベースで評価継続となっています。")
+
+        if au["avoided_loss"] > 0:
+            notes.append(
+                f"週末終値（{_fmt_price(au['last_close'])}・持ち越し時 {_fmt_yen(au['hold_pnl'])}）と比較し、{au['avoided_loss']:,}円分の追加損失を回避しました。"
+            )
+
+        if st["strategy"] == "A" and st.get("earnings_date") and not r["df"].empty:
+            handoff = check_strategy_a_to_c_handoff(st["ticker"], st["earnings_date"], r["df"])
+            if handoff.get("triggered"):
+                notes.append(
+                    f"決算翌日（{handoff.get('date')}）にギャップ +{handoff.get('gap_up_pct')}%・出来高 {handoff.get('volume_multiple')}倍となり、戦略C（好決算飛び乗り）シグナルが点灯しました。"
+                )
+
+        lines.append("".join(notes))
+        lines.append("")
+
+    lines.append("---")
+    lines.append("")
+    lines.append("## 運用上の総括・来週へのチェックポイント")
+    lines.append("")
+    lines.append("1. **機械的損切りと決算前手仕舞いの徹底**：想定と逆行した際にルール通り撤退することで、ストップ安や決算ギャップの直撃を最小限に抑えられます。")
+    lines.append("2. **単元未満株の執行コスト管理**：S株を利用する場合はザラ場逆指値が使えない前提でロットを抑えるか、100株単元完結銘柄の優先度を上げるのが有効です。")
+    lines.append("3. **分割利確の積極活用**：第1ターゲット（半値目標）到達時に半分を利益確定し、残玉の逆指値を建値へ引き上げることで勝率とメンタルの安定性が高まります。")
+    lines.append("")
+    lines.append("※本記事は過去の予測レポートと実績株価データの事後検証を目的としており、特定銘柄の売買を推奨するものではありません。投資判断はご自身の責任でお願いいたします。")
+
+    md_content = "\n".join(lines).rstrip() + "\n"
+
+    if copy_clipboard and sys.platform == "win32":
         try:
             p = subprocess.Popen(["clip.exe"], stdin=subprocess.PIPE, close_fds=True)
             p.communicate(input=md_content.encode("cp932", errors="ignore"))
-            print("📋 事後検証note用記事をクリップボードに自動コピーしました！")
-        except Exception:
-            pass
+            print("📋 note用記事テキストをクリップボードに自動コピーしました！（そのままnoteに貼り付け可能）")
+        except Exception as exc:
+            print(f"[クリップボードコピー失敗] {exc}")
 
-    # ファイル保存
     if output_path:
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
         with open(output_path, "w", encoding="utf-8") as f:
@@ -515,14 +843,28 @@ def generate_review_markdown(
     return md_content
 
 
-if __name__ == "__main__":
-    rep_path = os.path.join(BASE_DIR, "reports", "note", "note_決算注目銘柄_20261018.md")
-    out_path = os.path.join(BASE_DIR, "reports", "note", "note_事後検証_20261024.md")
-    if len(sys.argv) > 1:
-        rep_path = sys.argv[1]
-    if len(sys.argv) > 2:
-        out_path = sys.argv[2]
-    s_date = sys.argv[3] if len(sys.argv) > 3 else "2026-10-19"
-    e_date = sys.argv[4] if len(sys.argv) > 4 else "2026-10-24"
+def main() -> None:
+    parser = argparse.ArgumentParser(description="決算トレード 事後検証note記事 統合生成エンジン")
+    parser.add_argument("--report", default="", help="検証元の事前予測note記事パス（省略時は直近ファイルを自動検出）")
+    parser.add_argument("--output", default="", help="出力先Markdownファイルパス（省略時は reports/note/note_事後検証_YYYYMMDD.md）")
+    parser.add_argument("--start", default="", help="検証開始日 YYYY-MM-DD（省略時は元レポート日付から自動算出）")
+    parser.add_argument("--end", default="", help="検証終了日 YYYY-MM-DD（省略時は元レポート日付から自動算出）")
+    parser.add_argument("--no-clipboard", action="store_true", help="クリップボードへの自動コピーを無効化する")
+    args = parser.parse_args()
 
-    generate_review_markdown(rep_path, out_path, start_date=s_date, end_date=e_date)
+    rep_path = args.report or find_latest_prediction_report()
+    out_path = args.output
+    if not out_path:
+        out_path = os.path.join(BASE_DIR, "reports", "note", f"note_事後検証_{date.today().strftime('%Y%m%d')}.md")
+
+    generate_review_markdown(
+        previous_report_path=rep_path,
+        output_path=out_path,
+        start_date=args.start or None,
+        end_date=args.end or None,
+        copy_clipboard=not args.no_clipboard,
+    )
+
+
+if __name__ == "__main__":
+    main()

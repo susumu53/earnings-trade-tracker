@@ -17,7 +17,9 @@ from tools.note_review_generator import (
     parse_previous_note_report,
     evaluate_scenario_pnl,
     check_strategy_a_to_c_handoff,
-    generate_review_markdown
+    generate_review_markdown,
+    resolve_review_window,
+    audit_realistic_execution,
 )
 
 
@@ -86,6 +88,62 @@ def test_strategy_a_to_c_handoff_trigger():
     assert handoff["triggered"] is True, "サイゼリヤの決算後ギャップアップは戦略C引き継ぎ対象となるべき"
     assert handoff["gap_up_pct"] >= 5.0
     assert "戦略C" in handoff["recommendation"]
+
+
+def test_resolve_review_window():
+    win = resolve_review_window("2026-12-05")
+    assert win["base_date"] == "2026-12-04"
+    assert win["week_start"] == "2026-12-07"
+    assert win["week_end"] == "2026-12-11"
+
+
+def test_strategy_a_next_week_earnings_not_exited():
+    sample_stock = {
+        "ticker": "4194",
+        "name": "ビジョナル",
+        "strategy": "A",
+        "entry_price": 9981.0,
+        "target_price": 10900.0,
+        "half_target_price": 10486.0,
+        "stop_loss": 9367.0,
+        "shares": 32,
+        "earnings_date": "2026-12-15",
+        "odd_lot": True,
+    }
+    daily_df = pd.DataFrame([
+        {"Date": "2026-12-07", "Open": 9980, "High": 10100, "Low": 9854, "Close": 10050, "Volume": 100000},
+        {"Date": "2026-12-10", "Open": 10200, "High": 10535, "Low": 10150, "Close": 10535, "Volume": 150000},
+        {"Date": "2026-12-11", "Open": 10300, "High": 10320, "Low": 10020, "Close": 10100, "Volume": 120000},
+    ]).set_index("Date")
+    pnl_res = evaluate_scenario_pnl(sample_stock, daily_df)
+    assert "決算前日ルール" not in pnl_res["judgment"], f"翌週決算で決済されてはいけない: {pnl_res['judgment']}"
+    assert pnl_res["exit_date"] == "2026-12-11"
+    assert pnl_res["exit_price"] == 10100.0
+
+
+def test_audit_realistic_execution_stop_day_low_and_odd_lot():
+    sample_stock = {
+        "ticker": "141A",
+        "name": "トライアルホールディングス",
+        "strategy": "C",
+        "entry_price": 4210.0,
+        "target_price": 4826.0,
+        "half_target_price": 4549.0,
+        "stop_loss": 3894.0,
+        "shares": 63,
+        "earnings_date": "2026-12-01",
+        "odd_lot": True,
+    }
+    daily_df = pd.DataFrame([
+        {"Date": "2026-12-07", "Open": 4200, "High": 4320, "Low": 4050, "Close": 4100, "Volume": 500000},
+        {"Date": "2026-12-10", "Open": 4050, "High": 4090, "Low": 3850, "Close": 3880, "Volume": 600000},
+        {"Date": "2026-12-11", "Open": 3860, "High": 3870, "Low": 3600, "Close": 3650, "Volume": 700000},
+    ]).set_index("Date")
+    audit = audit_realistic_execution(sample_stock, daily_df)
+    assert audit["stop_day_low"] == 3850.0
+    assert audit["odd_lot_close_date"] == "2026-12-10"
+    assert audit["odd_lot_close_pnl"] == (3880 - 4210) * 63
+    assert audit["realistic_pnl"] == (3880 - 4210) * 63
 
 
 if __name__ == "__main__":
