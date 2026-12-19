@@ -310,7 +310,10 @@ def evaluate_scenario_pnl(stock: Dict[str, Any], daily_df: pd.DataFrame) -> Dict
     exit_reason = ""
     settled = False
 
-    for cur_date, row in daily_df.iterrows():
+    # 戦略Aは決算日以降のバーを持ち越さないため、シミュレーション対象を決算前日までで打ち切る
+    sim_df = daily_df.loc[daily_df.index < edate] if (strat == "A" and edate) else daily_df
+
+    for cur_date, row in sim_df.iterrows():
         cur_date_s = str(cur_date)
         bar_high = float(row["High"])
         bar_low = float(row["Low"])
@@ -360,12 +363,15 @@ def evaluate_scenario_pnl(stock: Dict[str, Any], daily_df: pd.DataFrame) -> Dict
     if not settled:
         # 戦略Aは「決算発表日が検証週内に到来する場合のみ」前営業日引けで規律手仕舞いする
         if strat == "A" and edate and edate <= last_date:
-            pre_dates = [str(d) for d in daily_df.index if str(d) < edate]
-            if pre_dates:
-                exit_date = pre_dates[-1]
-                exit_price = float(daily_df.loc[exit_date, "Close"])
-                judgment = "△ 決算前日ルール手仕舞い"
-                exit_reason = f"決算日({edate})直前の営業日終値で規律決済"
+            if not sim_df.empty:
+                exit_date = str(sim_df.index[-1])
+                exit_price = float(sim_df["Close"].iloc[-1])
+                if half_taken:
+                    judgment = "○ 半値利確＋決算前日ルール手仕舞い"
+                    exit_reason = f"{half_exit_date}に半値利確後、決算日({edate})前日の{exit_date}終値で残玉規律決済"
+                else:
+                    judgment = "△ 決算前日ルール手仕舞い"
+                    exit_reason = f"決算日({edate})直前の営業日終値で規律決済"
                 settled = True
             else:
                 exit_date = str(daily_df.index[0])
@@ -484,9 +490,15 @@ def audit_realistic_execution(stock: Dict[str, Any], daily_df: pd.DataFrame, sim
         realistic_pnl = int(round((gap_down_open - entry_price) * shares))
 
     avoided_loss = max(0, realistic_pnl - hold_pnl)
+    first_date = str(daily_df.index[0])
+    first_open = float(daily_df["Open"].iloc[0])
+    gap_up_above_target = first_open >= target_price
 
     return {
         "is_odd_lot": is_odd,
+        "first_date": first_date,
+        "first_open": first_open,
+        "gap_up_above_target": gap_up_above_target,
         "last_date": last_date,
         "last_close": last_close,
         "hold_pnl": hold_pnl,
@@ -592,6 +604,8 @@ def _build_verdict_label(stock: Dict[str, Any], sim: Dict[str, Any], audit: Dict
         return f"損切り防衛（{sim['exit_date']} 逆指値 {_fmt_price(sim['exit_price'])}）"
     if sim.get("breakeven_stopped"):
         return f"半値利確＋建値撤退（{sim['exit_date']} {_fmt_price(sim['exit_price'])}）"
+    if sim.get("half_taken") and "決算前日ルール" in sim["judgment"]:
+        return f"半値利確＋決算前日撤退（{sim['exit_date']} 終値 {_fmt_price(sim['exit_price'])}）"
     if "決算前日ルール" in sim["judgment"]:
         return f"決算前利確・撤退（{sim['exit_date']} 終値 {_fmt_price(sim['exit_price'])}）"
     if sim.get("half_taken"):
@@ -857,6 +871,14 @@ def generate_review_markdown(
             )
         elif sim["target_reached"]:
             notes.append(f"{sim['exit_date']}に上値を伸ばし、目標株価 {_fmt_price(st['target_price'])} に到達して利益確定となりました。")
+            if au.get("gap_up_above_target"):
+                notes.append(
+                    f"なお週初（{au['first_date']}）の寄り付き時点で {_fmt_price(au['first_open'])} と目標株価（{_fmt_price(st['target_price'])}）を上回る大幅ギャップアップとなったため、週末エントリー基準の理論到達であり週明け新規の飛びつきは注意が必要です。"
+                )
+        elif sim.get("half_taken") and "決算前日ルール" in sim["judgment"]:
+            notes.append(
+                f"{sim['half_exit_date']}に半値目標（{_fmt_price(au['half_target'])}）で半分利確後、戦略Aの『決算持ち越し禁止ルール』に基づき決算日（{st['earnings_date']}）直前の {sim['exit_date']} 大引け（{_fmt_price(sim['exit_price'])}）で残玉を手仕舞いました。"
+            )
         elif "決算前日ルール" in sim["judgment"]:
             notes.append(
                 f"戦略Aの『決算持ち越し禁止ルール』に基づき、決算日（{st['earnings_date']}）直前の {sim['exit_date']} 大引けで手仕舞いました。"

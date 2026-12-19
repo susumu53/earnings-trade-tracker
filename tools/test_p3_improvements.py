@@ -281,6 +281,35 @@ def test_evaluate_scenario_pnl_half_target_breakeven_stop():
     assert pnl_res["pnl_amount"] == (16 * (10486.0 - 9981.0))
 
 
+def test_strategy_a_stops_at_pre_earnings_close_even_if_post_earnings_hits_target():
+    sample_stock = {
+        "ticker": "8956",
+        "name": "ＮＴＴ都市開発リート投資法人",
+        "strategy": "A",
+        "entry_price": 117500.0,
+        "half_target_price": 121054.0,
+        "target_price": 123962.0,
+        "stop_loss": 113486.0,
+        "shares": 4,
+        "unit_shares": 1,
+        "earnings_date": "2026-12-16",
+        "odd_lot": False,
+    }
+    daily_df = pd.DataFrame([
+        {"Date": "2026-12-14", "Open": 117800, "High": 120600, "Low": 117700, "Close": 120300, "Volume": 2982},
+        {"Date": "2026-12-15", "Open": 120900, "High": 122900, "Low": 120700, "Close": 122300, "Volume": 5747},
+        {"Date": "2026-12-16", "Open": 123200, "High": 123800, "Low": 121100, "Close": 121300, "Volume": 6926},
+        {"Date": "2026-12-17", "Open": 123000, "High": 124900, "Low": 121900, "Close": 122500, "Volume": 5817},
+        {"Date": "2026-12-18", "Open": 124100, "High": 125200, "Low": 123400, "Close": 124500, "Volume": 7903},
+    ]).set_index("Date")
+    pnl_res = evaluate_scenario_pnl(sample_stock, daily_df)
+    assert pnl_res["half_taken"] is True
+    assert pnl_res["target_reached"] is False
+    assert pnl_res["exit_date"] == "2026-12-15"
+    assert pnl_res["exit_price"] == 122300.0
+    assert pnl_res["pnl_amount"] == 16708.0
+
+
 if __name__ == "__main__":
     import inspect
     fns = [f for n, f in sorted(globals().items()) if n.startswith("test_") and inspect.isfunction(f)]
