@@ -310,6 +310,52 @@ def test_strategy_a_stops_at_pre_earnings_close_even_if_post_earnings_hits_targe
     assert pnl_res["pnl_amount"] == 16708.0
 
 
+def test_note_markdown_contains_no_blockquote_lists():
+    import re
+    from tools.note_generator import generate_note_markdown, get_upcoming_week_dates
+
+    sample_opp = {
+        "ticker": "7611",
+        "name": "ハイデイ日高",
+        "sector": "小売業",
+        "strategy": "A",
+        "strategy_name": "戦略A: 決算前モメンタム",
+        "current_price": 3445.0,
+        "price_date": "2026-12-25",
+        "earnings_date": "2027-01-05",
+        "days_until_earnings": 8,
+        "business_days_until": 4,
+        "technical_pattern": "25日線押し目反発型",
+        "target_price": 3702.0,
+        "half_target_price": 3586.0,
+        "stop_loss": 3320.0,
+        "expected_return_pct": 7.47,
+        "risk_reward_ratio": 2.06,
+        "score": 81.0,
+        "rank": "S (最有力・急騰期待)",
+        "avg_turnover_25d": 450_000_000,
+        "market_cap": 120_000_000_000,
+        "ma25_bias_pct": 1.2,
+        "volume_ratio": 1.1,
+    }
+    md = generate_note_markdown([sample_opp], get_upcoming_week_dates())
+    bad_lines = [ln for ln in md.splitlines() if re.match(r"^\s*>\s*-", ln)]
+    assert not bad_lines, f"note記事に `> -` 記法が混入しています: {bad_lines}"
+
+    report_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "reports", "note", "note_決算注目銘柄_20261228.md"
+    )
+    if os.path.exists(report_path):
+        with open(report_path, "r", encoding="utf-8") as f:
+            rep_text = f.read()
+        rep_bad = [ln for ln in rep_text.splitlines() if re.match(r"^\s*>\s*-", ln)]
+        assert not rep_bad, f"note_決算注目銘柄_20261228.md に `> -` 記法が残っています: {rep_bad}"
+        stocks, meta = parse_previous_note_report(report_path)
+        assert len(stocks) == 7
+        assert meta["recommended_tickers"] == ["7611", "4187", "9793"]
+
+
 if __name__ == "__main__":
     import inspect
     fns = [f for n, f in sorted(globals().items()) if n.startswith("test_") and inspect.isfunction(f)]

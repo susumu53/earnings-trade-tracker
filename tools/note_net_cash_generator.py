@@ -165,12 +165,12 @@ def generate_net_cash_note_markdown(payload: Dict[str, Any], today: Optional[dat
         "抽出基準は、より実態に即した **`実質ネットキャッシュ ＝ (現預金＋短期有価証券) − 有利子負債 ≧ 時価総額`**（NC倍率 1.00倍以上）です。"
     )
     lines.append("")
-    lines.append("> **📊 東証全上場企業スキャン結果サマリー**")
-    lines.append(f"> - **実質ネットキャッシュ ≧ 時価総額（NC倍率1.00倍以上）**: **{matched_cnt} 社**")
-    lines.append(f"> - **👑 うち「純粋自己資金（預り金・前受金ノイズ除外）× 営業黒字」厳選**: **{len(pure_prof)} 社**")
-    lines.append(f"> - **💎 うち完全無借金企業（有利子負債ゼロ）**: **{debt_free_cnt} 社** ／ **🏆 NC倍率1.5倍以上**: **{super_cnt} 社**")
-    lines.append(f"> - **該当{matched_cnt}社の中央値PBR**: **{median_pbr}**")
-    lines.append(f"> - **（参考）負債控除前の単純「現預金≧時価総額」**: {gross_cnt} 社 ／ **グレアム流「流動資産−総負債≧時価総額」**: {graham_cnt} 社")
+    lines.append("**📊 東証全上場企業スキャン結果サマリー**")
+    lines.append(f"- **実質ネットキャッシュ ≧ 時価総額（NC倍率1.00倍以上）**: **{matched_cnt} 社**")
+    lines.append(f"- **👑 うち「純粋自己資金（預り金・前受金ノイズ除外）× 営業黒字」厳選**: **{len(pure_prof)} 社**")
+    lines.append(f"- **💎 うち完全無借金企業（有利子負債ゼロ）**: **{debt_free_cnt} 社** ／ **🏆 NC倍率1.5倍以上**: **{super_cnt} 社**")
+    lines.append(f"- **該当{matched_cnt}社の中央値PBR**: **{median_pbr}**")
+    lines.append(f"- **（参考）負債控除前の単純「現預金≧時価総額」**: {gross_cnt} 社 ／ **グレアム流「流動資産−総負債≧時価総額」**: {graham_cnt} 社")
     lines.append("")
     if sec_summary:
         lines.append(

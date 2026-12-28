@@ -413,9 +413,9 @@ def _describe_portfolio_guide(
 
     # 事後検証パーサー (tools/note_review_generator.py) 互換のサマリー行
     slots_str = "、".join(f"[{t}]" for t in pf["selected"]) if pf["selected"] else "該当なし"
-    lines.append(f"> - **全{len(sorted_opps)}銘柄同時保有時**: 買付代金 {pf['total_cost']:,} 円 / 最大損失合計 {pf['total_risk']:,} 円（元本比 {total_risk_pct:.1f}%）")
-    lines.append(f"> - **同時保有の推奨枠（スコア上位から元本・リスク上限内で選定）**: {len(pf['selected'])} 銘柄 → {slots_str}")
-    lines.append(f">   - 枠内買付代金 **{pf['selected_cost']:,} 円** / 最大損失合計 **{pf['selected_risk']:,} 円（元本比 {selected_risk_pct:.1f}%）**")
+    lines.append(f"- **全{len(sorted_opps)}銘柄同時保有時**: 買付代金 {pf['total_cost']:,} 円 / 最大損失合計 {pf['total_risk']:,} 円（元本比 {total_risk_pct:.1f}%）")
+    lines.append(f"- **同時保有の推奨枠（スコア上位から元本・リスク上限内で選定）**: {len(pf['selected'])} 銘柄 → {slots_str}")
+    lines.append(f"- **枠内買付代金・最大損失**: **{pf['selected_cost']:,} 円** / 最大損失合計 **{pf['selected_risk']:,} 円（元本比 {selected_risk_pct:.1f}%）**")
     lines.append("")
     lines.append(
         "> 📌 **単元未満株（ミニ株）を使う際の実務ルール**: "
@@ -688,22 +688,22 @@ def _build_stock_narrative(
     lines.append("")
 
     # --- 事後検証スクリプト (tools/note_review_generator.py) 互換の4行トレード設計メモ ---
-    lines.append(f"> **📌 [{t}] {name} トレード設計メモ**")
-    lines.append(f"> - **決算発表予定日**: **{edate}**（{days_memo_str}） / **総合スコア**: **{score} 点**（{rank}）")
+    lines.append(f"**📌 [{t}] {name} トレード設計メモ**")
+    lines.append(f"- **決算発表予定日**: **{edate}**（{days_memo_str}） / **総合スコア**: **{score} 点**（{rank}）")
     lines.append(
-        f"> - **現在株価**: {format_currency(cur_price)} ➔ **目標利確株価**: **{target_str}**（想定 **+{exp_ret}%**） / "
+        f"- **現在株価**: {format_currency(cur_price)} ➔ **目標利確株価**: **{target_str}**（想定 **+{exp_ret}%**） / "
         f"**損切りライン**: **{stop_str}**（{loss_pct_str}・RR比 **1:{rr}**）"
     )
     if unit_shares == 1:
         lines.append(
-            f"> - **推奨買付口数**: **{plan['shares']:,} {unit_label}**（1口単位・通常取引・約 {plan['cost']:,} 円 / 最大許容リスク **{plan['risk']:,} 円**）"
+            f"- **推奨買付口数**: **{plan['shares']:,} {unit_label}**（1口単位・通常取引・約 {plan['cost']:,} 円 / 最大許容リスク **{plan['risk']:,} 円**）"
         )
     else:
         odd_lot_prefix = "単元未満株・ミニ株推奨・" if plan["odd_lot"] else ""
         lines.append(
-            f"> - **推奨買付株数**: **{plan['shares']:,} {unit_label}**（{odd_lot_prefix}約 {plan['cost']:,} 円 / 最大許容リスク **{plan['risk']:,} 円**）"
+            f"- **推奨買付株数**: **{plan['shares']:,} {unit_label}**（{odd_lot_prefix}約 {plan['cost']:,} 円 / 最大許容リスク **{plan['risk']:,} 円**）"
         )
-    lines.append(f"> - **ポートフォリオ位置付け**: {slot_memo}")
+    lines.append(f"- **ポートフォリオ位置付け**: {slot_memo}")
     lines.append("")
     lines.append("---")
     lines.append("")
