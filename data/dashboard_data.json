@@ -1,11 +1,11 @@
 {
   "status": "success",
-  "updated_at": "2027-01-01 08:30:15 (JST)",
+  "updated_at": "2027-01-01 17:00:15 (JST)",
   "is_static": true,
   "scan_stats": {
     "total_scanned": "JPX東証全銘柄 (公式発表一覧 2ファイル網羅)",
     "matched": 349,
-    "elapsed_sec": 3.64,
+    "elapsed_sec": 3.59,
     "scan_date": "2027-01-01",
     "method": "JPX_OFFICIAL_EXCEL_ALL",
     "from_cache": true
